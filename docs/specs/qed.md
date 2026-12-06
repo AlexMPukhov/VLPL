@@ -233,6 +233,8 @@ qed {
   pair_electrons = pe                   # Breit-Wheeler pairs from `photons` (decision 96): electrons (q = -1, m = 1) ...
   pair_positrons = pp                   # ... and positrons (q = 1, m = 1), both mobile; both or none; model = monte_carlo
   pair_selection = true                 # the photon Stokes vector changes without a decay (dichroism)
+  pair_radiation = true                 # the pair species radiate even if `species` does not list them (added; decision 128);
+                                        # false: they do not (summary and a warning at the start; rejected if species lists them)
 }
 ```
 Outputs: dir/qed.txt at the cadence of diag.txt (per species: weight, <S>, <|S|>, <chi>, chi_max, emitted number and energy,

@@ -39,7 +39,7 @@ bool exists(hid_t parent, const std::string& path);   // every link of the path
 std::vector<std::string> children(hid_t group);       // names of the links, in name order
 bool is_group(hid_t parent, const std::string& name);
 
-// attributes (strings fixed-length ASCII, null-terminated, as openPMD-api writes them)
+// attributes (written as fixed-length ASCII strings, null-terminated, as openPMD-api writes them; read: fixed or variable length)
 void attr(hid_t obj, const std::string& name, const std::string& v);
 void attr(hid_t obj, const std::string& name, const char* v);
 void attr(hid_t obj, const std::string& name, const std::vector<std::string>& v);
@@ -47,7 +47,7 @@ template <class T> void attr(hid_t obj, const std::string& name, T v);
 template <class T> void attr(hid_t obj, const std::string& name, const std::vector<T>& v);
 bool has_attr(hid_t obj, const std::string& name);
 std::string attr_string(hid_t obj, const std::string& name);
-std::vector<std::string> attr_strings(hid_t obj, const std::string& name);   // array of fixed-length strings
+std::vector<std::string> attr_strings(hid_t obj, const std::string& name);   // array of strings (fixed or variable length)
 std::vector<double> attr_reim(hid_t obj, const std::string& name);   // real or complex values as (re, im) pairs
 template <class T> std::vector<T> attr_vec(hid_t obj, const std::string& name);   // converted to T
 template <class T> T attr_num(hid_t obj, const std::string& name) { return attr_vec<T>(obj, name).at(0); }

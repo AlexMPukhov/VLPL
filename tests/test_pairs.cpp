@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <vector>
 #include "common.hpp"
@@ -540,6 +541,114 @@ void p_deck() {
 }
 }  // namespace
 
+
+// P8: qed.photon_polarization = false (decision 126, the GUINEA-PIG comparison): the cascade of P5 (Cart3D) with the photons
+//     stored unpolarized and no selection. Every photon in ph has xi = 0, the energy balance holds as in P5, and the pair
+//     yield is above that of the polarized run (the emitted photons are polarized mostly along e1, xi3 > 0, and decay at
+//     the lower rate T0 - xi3 T3).
+void p_unpolarized(Comm& comm) {
+    const double B0 = 20 / (2000 * qed_hw(LAM));
+    double yield[2] = {0, 0}, xmax = 0, bal = 0;
+    for (int up = 0; up < 2; ++up) {
+        Config c = deck_config(cascade_deck(false, up ? " photon_polarization = false\n" : ""), "pairs_tmp.deck");
+        Simulation s(c, comm);
+        s.init();
+        set_b(s, false, B0);
+        Species& e = s.species[size_t(idx(s, "e"))];
+        Species& ph = s.species[size_t(idx(s, "ph"))];
+        double e0 = e.kinetic_energy();
+        comm.allreduce_sum(&e0, 1);
+        for (int n = 0; n < 40; ++n) s.step();
+        double pr[2], rad[2];
+        qed_pair_totals(s, pr);
+        qed_totals(s, rad);
+        double w0 = 0;
+        { const std::vector<double> w = e.get(Species::W); for (double x : w) w0 += x; }
+        comm.allreduce_sum(&w0, 1);
+        yield[up] = pr[0];
+        if (!up) continue;
+        const int x0 = ph.slot("xi1");
+        for (int k = 0; k < 3; ++k) { const std::vector<double> v = ph.get(x0 + k); for (double x : v) xmax = std::max(xmax, std::abs(x)); }
+        xmax = comm.allreduce_max(xmax);
+        double v[4] = {0, 0, 0, 0}, lost = 0;
+        const char* nm[4] = {"e", "pe", "pp", "ph"};
+        for (int k = 0; k < 4; ++k) { v[k] = s.species[size_t(idx(s, nm[k]))].kinetic_energy(); lost += s.species[size_t(idx(s, nm[k]))].lost_energy; }
+        comm.allreduce_sum(v, 4);
+        comm.allreduce_sum(&lost, 1);
+        bal = (v[0] + v[1] + v[2] + v[3] + 2 * pr[0] + (rad[0] - rad[1]) + lost - e0) / e0;
+    }
+    check("pairs P8: photon_polarization = false: photons unpolarized, energy balance, more pairs than polarized photons",
+          xmax == 0 && std::abs(bal) < 1e-9 && yield[1] > yield[0] && yield[0] > 0,
+          fmt("max|xi| %.1e", xmax) + fmt(", balance %.1e", bal) + fmt(", pair yield unpolarized / polarized %.4f", yield[1] / yield[0]));
+}
+// P9 (decision 128): created pairs keep their QED physics whatever qed.species lists. The cascade of P5 (Cart3D) with
+//   (A) qed.species = e pe pp, (B) qed.species = e (the pair species are added: the same species order, so B = A up to the order of the OpenMP sums),
+//   (C) qed.species = e and pair_radiation = false (the pairs do not radiate). Independent check of C: in the constant B
+//   (no work on the particles) a pair that does not radiate keeps its energy, so the kinetic energy of the pairs + their
+//   rest energy 2 m c^2 = the energy of the decayed photons (minus what left the box); in A the pairs radiate and fall short.
+//   Deck checks: the warnings of qed_deck_warnings, and pair_radiation = false with a listed pair species is rejected.
+void p_pair_radiation(Comm& comm) {
+    const double B0 = 20 / (2000 * qed_hw(LAM));
+    auto only_e = [](std::string d) {
+        const std::string a = " species = e pe pp\n";
+        d.replace(d.find(a), a.size(), " species = e\n");
+        return d;
+    };
+    double rad[3] = {0, 0, 0}, pairs[3] = {0, 0, 0}, miss[3] = {0, 0, 0};
+    size_t added[3] = {0, 0, 0}, warned[3] = {0, 0, 0};
+    for (int r = 0; r < 3; ++r) {
+        const std::string d = r == 0 ? cascade_deck(false) : only_e(cascade_deck(false, r == 2 ? " pair_radiation = false\n" : ""));
+        Config c = deck_config(d, "pairs_tmp.deck");
+        added[r] = c.qed.pair_added.size();
+        for (const auto& w : qed_deck_warnings(c)) warned[r] += w.second.find("pair_radiation = false") != std::string::npos;
+        Simulation s(c, comm);
+        s.init();
+        set_b(s, false, B0);
+        for (int n = 0; n < 40; ++n) s.step();
+        double t[2], pr[2];
+        qed_totals(s, t);
+        qed_pair_totals(s, pr);
+        double v[3] = {s.species[size_t(idx(s, "pe"))].kinetic_energy() + s.species[size_t(idx(s, "pp"))].kinetic_energy(),
+                       s.species[size_t(idx(s, "pe"))].lost_energy + s.species[size_t(idx(s, "pp"))].lost_energy, 0};
+        comm.allreduce_sum(v, 2);
+        rad[r] = t[0];
+        pairs[r] = pr[0];
+        miss[r] = (pr[1] - (v[0] + v[1] + 2 * pr[0])) / pr[1];   // energy the pairs gave away (radiated) / decayed photon energy
+    }
+    check("pairs P9: qed.species without the pair species: the pairs are added and radiate (= the deck listing them to 1e-12: the OpenMP sums); "
+          "pair_radiation = false: the pairs keep the decayed photons' energy, warned",
+          std::abs(rad[1] / rad[0] - 1) < 1e-12 && std::abs(pairs[1] / pairs[0] - 1) < 1e-12 && added[0] == 0 && added[1] == 2 && added[2] == 0 && warned[1] == 0 &&
+              warned[2] == 1 && miss[0] > 1e-3 && std::abs(miss[2]) < 1e-9 && rad[2] < rad[0] && pairs[2] > 0,
+          fmt("pairs radiate: energy given away by the pairs / decayed %.4f (listed), %.4f (added)", miss[0], miss[1]) +
+              fmt("; pair_radiation = false: %.1e", miss[2]) + fmt(", emitted energy / that with radiating pairs %.4f", rad[2] / rad[0]) +
+                  fmt("; added - listed: emitted %.1e", rad[1] / rad[0] - 1, 0) + fmt(", pairs %.1e", pairs[1] / pairs[0] - 1) +
+                  fmt("; added %.0f %.0f", double(added[0]), double(added[1])) + fmt(" %.0f, warned", double(added[2])) +
+                  fmt(" %.0f %.0f", double(warned[1]), double(warned[2])) + fmt(", pairs %.3g", pairs[2]));
+    // deck checks
+    auto warns = [](const std::string& deck) {
+        std::vector<std::string> m;
+        for (const auto& w : qed_deck_warnings(deck_config(deck, "pairs_tmp.deck"))) m.push_back(w.second);
+        return m;
+    };
+    auto has = [](const std::vector<std::string>& m, const char* s) {
+        for (const std::string& x : m) if (x.find(s) != std::string::npos) return true;
+        return false;
+    };
+    const std::string base = cascade_deck(false);
+    bool rejected = false;
+    try { deck_config(cascade_deck(false, " pair_radiation = false\n"), "pairs_tmp.deck"); } catch (const std::exception&) { rejected = true; }
+    std::string extra_ph = base, lepton = base, nopairs = base;
+    extra_ph.replace(extra_ph.find("species ph {"), 0, "species ph2 {\n kind = photon\n}\n");
+    lepton.replace(lepton.find(" species = e pe pp\n"), 19, " species = pe pp\n");
+    for (const char* k : {" pair_electrons = pe\n", " pair_positrons = pp\n"}) nopairs.replace(nopairs.find(k), std::strlen(k), "");
+    const std::vector<std::string> w0 = warns(base), w1 = warns(extra_ph), w2 = warns(lepton), w3 = warns(nopairs);
+    check("pairs P9b: deck warnings (decision 128): none for the plain cascade deck; a second photon species that never decays, "
+          "a lepton species not in qed.species, photons without pair species; pair_radiation = false with a listed pair species rejected",
+          w0.empty() && has(w1, "ph2 (kind = photon) is not qed.photons") && has(w2, "species e (electrons) does not radiate") &&
+              has(w3, "never decay") && rejected,
+          fmt("%.0f / ", double(w0.size())) + fmt("%.0f / ", double(w1.size())) + fmt("%.0f / ", double(w2.size())) +
+              fmt("%.0f warnings", double(w3.size())));
+}
 void test_pairs(Comm& comm) {
     p_tables();
     p_spectrum();
@@ -548,5 +657,7 @@ void test_pairs(Comm& comm) {
     p_orientation();
     p_cascade(comm);
     p_cascade_irip(comm);
+    p_unpolarized(comm);
+    p_pair_radiation(comm);
     p_deck();
 }

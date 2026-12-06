@@ -20,6 +20,7 @@
 // its face 2 pi rh_j dz. The continuity is a statement about charges and fluxes in xi: exact on any grid.
 #include <cmath>
 #include "external.hpp"
+#include "analytic_laser.hpp"
 #include "pushers.hpp"
 #include "rz.hpp"
 #include "species.hpp"
@@ -247,19 +248,27 @@ template <int O> void push_deposit_impl(Species& sp, FieldsRZ& f, Pusher pusher,
     const int* ZS = sp.zslot >= 0 ? sp.ptr<int>(sp.zslot) : nullptr;   // charge state per particle (ionization.hpp)
     const double qmdt0 = sp.q * k.dt / sp.m, q0 = sp.q, xf = d.xfreeze;
     const QuadView qv = quadrupoles();              // external quadrupoles (external.hpp): lab z = X, axes (z, x, y)
+    const AnView an = analytic_view();              // analytic lasers (analytic_laser.hpp), particle axes (z, x, y)
+    const double* TB = sp.slot("t_birth") >= 0 ? sp.ptr<double>(sp.slot("t_birth")) : nullptr;
     par_for(long(sp.size()), [=] HD(long p) {
         if (X[p] >= xf) return;                                   // entry columns of the moving window
         const double qmdt = ZS ? qmdt0 * ZS[p] : qmdt0, q = ZS ? q0 * ZS[p] : q0;
         // particle axes (z, x, y): X holds z, Y holds x, Z holds y
         const double p0[3] = {X[p] - k.lo, Y[p], Z[p]};
-        double E[3], B[3], u[3] = {UX[p], UY[p], UZ[p]};
+        double E[3], B[3], u[3] = {UX[p], UY[p], UZ[p]}, dv[3];
+        bool sub = false;
         if (pusher != Pusher::None) {                             // None: pushed before by rz_push_store (decision 15)
             gather_rz<O>(F, k, p0[0], p0[1], p0[2], E, B);
             if (qv.n) qv.add(X[p], p0[1], p0[2], u[0] * k.dt / sqrt(1.0 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), B);
-            push_momentum_inline(pusher, qmdt, E, B, u);
+            if (an.na) {                                          // near a pulse: sub-cycled push, the drift integrated
+                const double xg[3] = {X[p], Y[p], Z[p]};
+                sub = an_push(an, pusher, qmdt, xg, E, B, TB ? TB[p] : -1e300, u, dv);
+            }
+            if (!sub) push_momentum_inline(pusher, qmdt, E, B, u);
         }
         const double ig = k.dt / sqrt(1.0 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-        double p1[3] = {p0[0] + u[0] * ig, p0[1] + u[1] * ig, p0[2] + u[2] * ig};
+        if (!sub) { dv[0] = u[0] * ig; dv[1] = u[1] * ig; dv[2] = u[2] * ig; }
+        double p1[3] = {p0[0] + dv[0], p0[1] + dv[1], p0[2] + dv[2]};
         UX[p] = u[0]; UY[p] = u[1]; UZ[p] = u[2];
         X[p] = p1[0] + k.lo; Y[p] = p1[1]; Z[p] = p1[2];
         p1[0] = X[p] - k.lo;                                      // the stored end point (as move_one, decision 58)
@@ -564,7 +573,9 @@ template <int O> void implicit_pass_impl(Species& sp, FieldsRZ& f, Field* et, Fi
     const long n = long(sp.size());
     double *U1x = u1p, *U1y = u1p + n, *U1z = u1p + 2 * n;
     const double qmdt = sp.q * k.dt / sp.m, q = sp.q, dt = k.dt, lo = k.lo;
+    const int* ZS = sp.zslot >= 0 ? sp.ptr<int>(sp.zslot) : nullptr;     // charge state per particle (plasma_state mix, ionization)
     par_for(n, [=] HD(long p) {
+        const double zq = ZS ? double(ZS[p]) : 1.0, qmz = qmdt * zq;
         const double r0[3] = {X[p] - lo, Y[p], Z[p]}, u0[3] = {UX[p], UY[p], UZ[p]};
         double u1[3] = {U1x[p], U1y[p], U1z[p]}, vb[3], r1[3], zg;
         if (mode == 0) {
@@ -574,7 +585,7 @@ template <int O> void implicit_pass_impl(Species& sp, FieldsRZ& f, Field* et, Fi
             ta = ta < 0 ? 0.0 : (ta > 1 ? 1.0 : ta);
             const double ax = r0[1] + ta * cx, ay = r0[2] + ta * cy;
             double g0[3];
-            cn_map<O>(T, FB, k, r0, u0, u1, nseg, qmdt, dt, lo, g0);
+            cn_map<O>(T, FB, k, r0, u0, u1, nseg, qmz, dt, lo, g0);
             bool newton = ax * ax + ay * ay < 4 * k.g.dr * k.g.dr;
             if (newton) {
                 double A[3][3];
@@ -582,7 +593,7 @@ template <int O> void implicit_pass_impl(Species& sp, FieldsRZ& f, Field* et, Fi
                     const double h = 1e-7 * (1 + fabs(u1[c]));
                     double up[3] = {u1[0], u1[1], u1[2]}, gc[3];
                     up[c] += h;
-                    cn_map<O>(T, FB, k, r0, u0, up, nseg, qmdt, dt, lo, gc);
+                    cn_map<O>(T, FB, k, r0, u0, up, nseg, qmz, dt, lo, gc);
                     for (int a = 0; a < 3; ++a) A[a][c] = (a == c ? 1.0 : 0.0) - (gc[a] - g0[a]) / h;
                 }
                 const double b[3] = {g0[0] - u1[0], g0[1] - u1[1], g0[2] - u1[2]};
@@ -608,7 +619,7 @@ template <int O> void implicit_pass_impl(Species& sp, FieldsRZ& f, Field* et, Fi
             for (int s = 1; s <= nseg; ++s) {
                 double a1[3];
                 for (int c = 0; c < 3; ++c) a1[c] = s == nseg ? r1[c] : r0[c] + (r1[c] - r0[c]) * (double(s) / nseg);
-                deposit_imp<O>(FB, k, a0, a1, q * W[p]);
+                deposit_imp<O>(FB, k, a0, a1, q * zq * W[p]);
                 for (int c = 0; c < 3; ++c) a0[c] = a1[c];
             }
         } else {
@@ -626,13 +637,14 @@ template <int O> void wp2_rz_impl(Species& sp, FieldsRZ& f, Field& Wf) {
     const double *UX = sp.ptr<double>(Species::UX), *UY = sp.ptr<double>(Species::UY), *UZ = sp.ptr<double>(Species::UZ);
     const double* W = sp.ptr<double>(Species::W);
     const double fq = sp.q * sp.q / sp.m;
+    const int* ZS = sp.zslot >= 0 ? sp.ptr<int>(sp.zslot) : nullptr;
     par_for(long(sp.size()), [=] HD(long p) {
         const double zl = X[p] - k.lo, r = sqrt(Y[p] * Y[p] + Z[p] * Z[p]);
         int i, j;
         double wz[O + 1], wr[O + 1];
         weights<O>(zl / k.dz - 0.5, i, wz); weights<O>(rz_xi(k.g, r, k.xm), j, wr);
         if (j + O + 1 > k.nr + k.ng) return;
-        const double c0 = fq * W[p] / sqrt(1.0 + UX[p] * UX[p] + UY[p] * UY[p] + UZ[p] * UZ[p]);
+        const double c0 = fq * (ZS ? double(ZS[p]) * ZS[p] : 1.0) * W[p] / sqrt(1.0 + UX[p] * UX[p] + UY[p] * UY[p] + UZ[p] * UZ[p]);
         for (int a = 0; a <= O; ++a)
             for (int b = 0; b <= O; ++b) {
                 double fs;

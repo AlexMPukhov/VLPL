@@ -2261,3 +2261,167 @@ Accepted by Alexander on 2026-10-26 (merge of the architecture spec, PR #1).
       one-pass moments = file_moments to 3.8e-12. examples/rz_bunch.deck (1 mm, conducting wall): sigma 2.996 / 3.002 ->
       3.1086 / 3.1140 um (free drift with the sampled moments 3.1099 / 3.1155, 0.05 % below), eps_n unchanged to 6
       digits, E 203.88875 -> 203.88933 MeV (+0.0006 MeV), dE/E 1.00e-4 -> 1.03e-4.
+
+126. **Colliding beams at gamma ~ 1e7: slice-neutral box, reach_perp, field split by direction, x filter** (renumbered from 118 at the merge with main, 2026-11-28; 2026-11-24 .. 27,
+     branch beam-beam; the split approved by Alexander: "Yes, split fields"; the filter after his "fix the field resolution").
+    - Box: open x, periodic y, z. `numerics.slice_neutral` removes the y-z mean of J per x slice (a periodic box cannot hold a
+      net slice charge; the self_field init leaves the sheet field Ex0 out). `numerics.reach_perp` sizes the guards for a
+      transverse move of that many cells per step and removes faster particles (pairs at large angles): c dt / h_z ~ 3700 here.
+    - `numerics.beam_split`, by species: set 0 the beams moving along +x (self_field species), set 1 those along -x, set 2 the
+      other charged species (pairs; Alexander 2026-11-27, "we have to fix that": a first split by direction left a pair moving
+      with eb blind to eb's field, not a 1/gamma^2 effect for GeV pairs at large angles, and 4e9 coherent pairs per crossing
+      at 10 TeV). A beam gathers the other beam set + set 2, pairs gather all sets, photons by direction; each set deposits its
+      own species and keeps its Gauss law. Test L6c.
+      Reason: at h_x / h_z = 3700 the iRIP field of a beam is not its discrete steady state; the parts that do not co-move enter
+      chi ~ gamma |E + v x B| amplified by 1e7: a lone 5 TeV beam radiated 6 % of its energy in 40 um (<chi> 3 -> 10). Neglected:
+      the force of a beam on itself, ~ (1/gamma^2 + theta^2) of its field. The solver is linear: the sum of the sets is the plain
+      field (L6a, 1e-15); `fields` holds the sum for the diagnostics. Restrictions: Cart3D lab frame, explicit mover, global
+      deposit, binomial filter only; no pml, side tube, media, window, metal, lasers, ionization, checkpoints.
+    - The near-Nyquist wake of iRIP: tan^2(w dt/2) = tan^2(k_x h_x/2) + kappa^2, kappa^2 = D^2 lambda / 4; a luminal source at
+      k_x h_x = pi - eps is off resonance only by ~ kappa^2 eps^3 / 16, so the Nyquist content of the macro-particle charge drives
+      a co-moving zigzag wake as large as the beam's field far outside it, felt by the other beam with nearly constant phase. The
+      binomial filter along x (zero at Nyquist), 2 passes, per set, the self-field init from the filtered charge: <chi> before
+      the collision 12.6 -> 0.003, dE 2445 -> 2192 GeV (10 TeV, half resolution); test L7 (tail 1.0 -> 4.3e-4 of the peak).
+
+127. **`numerics.free_space`: open transverse boundaries for the field each beam feels** (renumbered from 119 at the merge with main, 2026-11-28; 2026-11-27, branch beam-beam;
+     Alexander asked for "open world" boundary conditions and chose this option after the CPML test).
+    - Problem: for flat beams the periodic images along the narrow axis strengthen the field along the wide one; the error
+      depends on L_narrow / sigma_wide: E_y over the beam 108 / 32 / 5 / 1.2 % for L / sigma_x = 1.5 / 3 / 5.9 / 11.8 (40:1).
+      10 TeV with the x filter: dE 2192 / 1844 / 1706 GeV for +-30 / 60 / 120 sigma_y (pairs off: 2110 / 1665): the trend is the
+      images. A uniform box of ~12 sigma_x is 8x GUINEA-PIG's cells; a 500:1 flat-beam case cannot afford it.
+    - Rejected: the CPML in y, z (sigma only, b = exp(-sigma dt)): for fields that change slowly at a point it suppresses the
+      transverse derivatives and the co-moving field piles up in the layers (20x the beam's peak); at +-30 sigma_y it only
+      halved the error (E_y +47 % at sigma_x), field solve 1.6x (nz 300) to 5.9x (nz 1200) the periodic one. A stretched
+      transverse grid (dense transforms as the CPML, non-uniform particles) is the largest change.
+    - Choice (option d): per set and x slice, E_c = -grad (G_free - G_per) * rho with the lattice Green functions of the
+      5-point operator of iRIP (G_free: Fourier integral along y, the exact three-point solution along z; G_per: the DFT
+      without the mean, i.e. slice_neutral), so the near field cancels exactly; convolution by zero padding to 2 ny x 2 nz
+      (Hockney). B_c = beta x E_c (E_y, B_z and E_z, B_y are co-located; the iRIP pancake has B_y = -E_z to 3 %). The charge of
+      a set is its luminal charge beta jx^{n+1/2} (filtered, before the slice mean is removed) shifted by half a cell to
+      t^{n+1}; at the start the deposited charge. E_c is added to the set's E, B before the push (the other direction gathers
+      it, and the pairs through the sum) and removed before the field step: the grid fields, their Gauss law and energy are those of the periodic box.
+    - Assumptions: the field outside the box is the 2D field of luminal charges (exact to O(1/gamma^2) for the beam
+      sets). The pairs' set (2) is not corrected (not luminal). Not for ranks along y, z, cartesian2d, o5. Cost: one padded
+      2D transform pair per beam set and step; memory 16 doubles per cell (padded spectrum and scratch, shared by the sets) plus 6 field arrays.
+    - Tests free_space F1-F3 (see STATUS).
+
+128. **Created pairs keep their QED physics; deck settings that leave physics out are warned** (2026-11-29, branch pair-qed;
+     accepted on 2026-11-29: Alexander, "the physics should not be affected by spurious deck settings. There should be a
+     warning").
+    - Problem: the 10 TeV deck (bench/beam_beam/ip10_flat.deck) had `qed.species = eb pb` with `pair_electrons = pair_e`,
+      `pair_positrons = pair_p`: the pairs were created but did not radiate, so no pair photons and no cascade, silently.
+      Half resolution: 4.55e9 pairs without, 5.60e9 with the pairs radiating (GUINEA-PIG's pairs radiate).
+    - Choice: `qed.pair_radiation = true` (default) adds the pair species to qed.species (the summary line "qed: the pairs
+      radiate: yes (decision 128: added ...)"); their photons go into qed.photons and decay like all others. `false` is the
+      explicit choice to leave it out: printed in the summary and warned at the start; false with a pair species listed in
+      qed.species is rejected (a contradiction).
+    - Warnings at the start (stderr, rank 0, with the macro-particles of the species): a kind = photon species that is not
+      qed.photons (never decays), a mobile electron / positron species not in qed.species (does not radiate), photons without
+      pair species (Breit-Wheeler off), photon_min_energy above 2 m c^2 (photons that could decay are dropped).
+    - numerics.reach_perp: the removal angle for v = c (atan(reach_perp h / c dt) along y and z) at the start; at the end per
+      species the removed macro-particles and their share of the weight (Species::reach_count, reach_weight, counted in
+      migrate where the particle set to x = 1e30 leaves the open x edge), a "warning:" when any was removed.
+    - Results that change: decks with pair species not listed in qed.species (in the repository: bench/beam_beam/ip10_flat.deck)
+      now include the pair radiation.
+    - Tests pairs P9 (the deck without the pair species = the deck listing them to 1e-12; pair_radiation = false: the pairs keep
+      the decayed photons' energy to 1e-9 in a constant B, warned), P9b (the warnings, the rejected contradiction), reach_perp
+      L4b (removal counts per species).
+
+129. **Analytic lasers: paraxial pulses acting on the particles only; sub-cycled push and sub-stepped ionization** (2026-11-30,
+     branch analytic-lasers; asked for by Alexander for localized ionization injection by side-injected UV pulses, "use VLPL-RZ, do
+     not simulate the side lasers on the grid but use analytic paraxial fields"; later: "rather general: arbitrary direction
+     of injection, not only from sides"; the details below are provisional, for his review).
+    - Blocks `analytic_laser [<name>]`: paraxial Gaussian pulses (Gouy phase, curvature, first-order longitudinal E and B) in
+      any direction and polarization, summed, evaluated at the particles (docs/specs/analytic_laser.md). Never on the grid:
+      no depletion, refraction or plasma dispersion of these pulses; the energy I_k they pay for ionization is not booked
+      (the ionization current takes its work from the grid field only).
+    - Near a pulse (|A| g > cutoff in the step's interval; default 1e-5: the cut tail leaves ~cutoff a0 of drift, 1e-3 left
+      2e-3 a0 in test A3) every species is pushed in M sub-steps (M odd, from `substeps` per carrier period of the shortest
+      wavelength): the kicks of [t_n - dt/2, t_n + dt/2] with the grid field held, the drift x^n -> x^{n+1} integrated over the
+      sub-steps with look-ahead kicks (M = 1 is the leapfrog). The deposit stays the straight segment (charge conserving).
+    - Ions near a pulse sample ADK in the same sub-steps (same random numbers as the step-wise sampling); electrons carry
+      t_birth (they get only the kicks after it) and `spot` (the strongest pulse at the birth). Grid-born electrons: t_birth =
+      t_n - dt/2, spot 0. Attributes only with analytic lasers: runs without them are unchanged (regression).
+    - Block `bunching [<name>]`: |<exp(i k zeta)>| per wavelength, total and per spot, with <zeta> and rms zeta, about the
+      group mean (two passes), host sums per rank and one reduction.
+    - Refused: flat 2D (a 3D pulse in a 2D model), the boosted frame, the implicit mover, spin / QED (their split push).
+    - Tests A1-A5 (tests/test_analytic.cpp) and tests/mpi.sh (examples/rz_side_injection.deck).
+
+130. **Plasma state from a file: the hydro -> PIC hand-over** (2026-12-03, branch plasma-state-file; asked for by Alexander to
+     continue a radiation-hydrodynamics pre-pulse simulation with VLPL; docs/specs/plasma_state.md).
+    - The file: openPMD, per ion species `<sp>_density` and `<sp>_charge_state`, `T_e`, `T_i`, one `velocity` for all
+      species, z the laser axis (RZ: z, r; 2D: z, x; 3D: z, x, y), uniform or rectilinear grid; the contract of the VLPL family.
+      Hand-over files of the group's hydro code are mapped to it by a converter (not part of this repository).
+    - Charge states per macro-ion: `mix` = the fraction Zbar - floor(Zbar) at floor + 1, done exactly by two macro-ions of
+      weights (1 - f) w, f w per point (**accepted by Alexander on 2026-12-03** as the default); `round` as the alternative.
+    - Electrons n_e = sum Z n_i with the loaded charge states at the same points (neutral to round-off, no initial field);
+      Maxwellian momenta with the local T_e, T_i around the common fluid velocity; multilinear interpolation; nothing outside
+      the file; a neutral low-density cut `min_density` on n_e, the removed particles and axis areal density reported.
+    - Block-wise reading: every rank reads the hyperslab of its box (+1 point) and frees it after the load.
+    - **Deck keys (accepted by Alexander on 2026-12-04)**: block `plasma_state { file, iteration, charge_states = mix|round,
+      min_density, x_origin y_origin z_origin }`, species keys `plasma_state = <file species> | electrons` with `element`.
+    - Refused: moving window, boosted frame, t_start, self_field, density_function, slab keys, u* / uth_* on such species.
+    - Tests: tests/test_plasma_state.cpp P0-P4; tests/plasma_state.sh (`make plasma_state`, RZ mix / round, 2D, 1 vs NP
+      ranks) with tools/plasma_state_check.py, whose reference is the file.
+
+131. **Laser from the cut; the hydro bridge** (2026-12-04, branch plasma-state-laser; docs/specs/plasma_state.md, "Laser from
+     the cut").
+    - The PIC run continues the plasma state with the rest of the laser pulse: `laser { envelope = plasma_state }` reads the
+      history I(t) after the cut from the file (group `laserHistory`, written by the converter from the hydro
+      code's pulse model), a0 from its peak intensity, waist and focus from the file; log-linear interpolation of I; carrier
+      counted from the run start. Through the open left edge only (no TFSF, antenna, boost).
+    - The bridge (Alexander, 2026-12-04: "simulating 5 ps in PIC is nonsense"): at the validity cut of the hydro code
+      the scale length at n_c is far below the laser wavelength and PIC would need a very fine grid over thousands of laser
+      periods. Instead the hydro code is run on past its validity limit by its input to shortly before the main pulse and the
+      PIC run starts there. A quasi-1D PIC check from the true cut through
+      the rising edge measures what the extension misses.
+    - The implicit mover (O6) now uses the per-particle charge state (`charge_state` attribute: plasma-state ions with mix,
+      impact ionization) in the push, the current and the preconditioner, Cartesian and RZ; it used the species charge q, and
+      Gauss's law drifted with the ion flow (tests/plasma_state.sh checks it). The explicit mover heats a dense foil at
+      omega_p dt > 1; the implicit mover keeps its energy.
+132. **Hybrid fluid markers: the Drude medium moves with the plasma** (2026-12-04, branch hybrid-foil; docs/specs/hybrid.md;
+     Alexander: "one can consider [the hybrid plasma] as consisting of movable hybrid neutral particles carrying current and
+     pressure. They can be moving according to j x B force and grad P. We can use them to bridge the hydro to PIC. Plasma at
+     low density is simulated as full iRIP, dense parts represented as hybrid particles"; "Yes, start stage 1").
+    - Why: a PIC foil at hundreds of n_c cools numerically (thermal noise of heavy macro-particles radiates through the grid). The fixed Drude medium (decision 84) has no such noise but does not
+      move, and its dissipated energy leaves the system.
+    - Stage 1: markers (a neutral Species: w ions of charge Z and mass M with their electrons, v, T_e, T_i) carry the medium:
+      every marker step deposits wp^2 = sum Z w S / dV and nu on the three current positions (linear weights). The grid
+      accumulates the impulse dt (rho_m E + u x B) (rho_m = -div P) and the Ohmic heat dt nu u^2 / wp^2 every field step; the
+      marker step shares them by mass and by electrons (totals exact), adds -dt_h grad p, moves the markers, updates T
+      adiabatically. J, P stay on the grid (Gauss law exact); the change of J^2 / (2 wp^2) at a rebuild is booked.
+    - Where the impulse lives (2026-12-05): every impulse stays at the position of the current that carries it (u x B at u_b,
+      rho_m E by parts as (P . grad) E at P_b), where the markers have mass by construction. The first version put the force
+      on the Jx nodes and lost the impulse at nodes without mass at the medium edges (radiation pressure -28 %). Now the grid
+      impulse reaches the markers exactly in any geometry (H4, sawtooth grating: 4e-14, none lost); the remaining momentum
+      error is second order in dx (H2: -2.5 % at lambda/20, -0.6 % at lambda/40). Oblique p light on a sharp hybrid edge
+      needs nu > 0 (with nu = 0 the resonance at the deposit edge reaches the grid scale and its force does not cancel).
+    - Pressure force (2026-12-05): material-point form with quadratic B-spline weights (nodal force sum w th grad S_i, nodal
+      mass, nodal acceleration gathered): momentum exact, no self-force, no impulse at massless nodes, no cell-crossing noise.
+      The first form (central difference of p shared by node mass) pinned lone markers to cell centres and stalled the
+      vacuum front (H1 momentum -4 % at every dx); now -0.49 % / -0.21 % at lambda/20 / lambda/40. The adiabatic density uses
+      the same quadratic weights.
+    - Markers from the plasma state file (2026-12-05; the hydro bridge): hybrid.plasma_state = <ion species>,
+      switch_density: every sampling point with n_e = sum clamp(Zbar) n_i >= switch goes to a marker (n_i, Zbar, T_e, T_i, v of
+      the file there), every point below to the PIC particles (the same n_e at the same point: never both). Each marker
+      carries its own charge state (attribute zb). One ion species yet. Test P6 (test_plasma_state): split, marker state,
+      sum wp^2 dV = sum Z w, all to round-off.
+    - PIC particles and markers (2026-12-05): Alexander proposed adding the pressure of the PIC particles in the marker region
+      to the markers' pressure; it was implemented, measured (a neutral gas pushed the markers with -p A while it lost no
+      momentum: total momentum not conserved) and dropped on his agreement: a species' pressure moves that species; the
+      electron pressure already reaches the markers through the field (the sheath field acts on the medium charge). The
+      missing coupling is collisional: hybrid.collisions (default on) collides every PIC particle with partners drawn from
+      the markers' ions and electrons of its cell (drifting Maxwellian; Perez binary collision, only the particle updated);
+      the markers of the cell take minus its momentum and energy change (same velocity change for all, the rest as heat into
+      T_e or T_i by partner): exact conservation (H5b, round-off). Rate against NRL slowing down in a cold background
+      (H5a: -0.6 %). It also gives the heat flow from the corona into the foil.
+    - Collision frequency (2026-12-05, Alexander: "Yes, Spitzer nu, rerun"): collision_frequency = spitzer, nu per marker
+      from Braginskii 1 / tau_e (NRL lnL), capped at v_e / r_a, deposited electron-weighted. A constant nu
+      over-absorbs the laser at the marker edge and overheats the edge markers.
+    - Markers back to particles (2026-12-05, Alexander: "Yes, implement it", after single markers drifted into the
+      corona): hybrid.return_density (default switch_density, plasma_state only). A marker with Z n_i < return_density becomes
+      pairs of electrons and ions at its position, u = v +- s n, with the marker's charge (neutral at one point), momentum,
+      energy and T_e, T_i (P7). The polarization P stays on the grid. Particles never become markers (one-way).
+    - Alexander (2026-12-04): the limits of stage 1 (Cartesian only, Z fixed per marker) are technical and are to be lifted
+      later. Not yet: RZ, EOS, heat conduction, viscosity, motional field v x B in the Drude response, advecting P,
+      particles -> markers, restarts, window, GPU marker loops.

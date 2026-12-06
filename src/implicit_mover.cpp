@@ -167,7 +167,7 @@ struct PassC {
     double dt, qmdt, qw0, ih[3], h[3], lo[3];
     int nseg;                                   // segments per path (work_path)
 };
-struct PV { double *x, *y, *z, *ux, *uy, *uz, *w, *u1x, *u1y, *u1z; };
+struct PV { double *x, *y, *z, *ux, *uy, *uz, *w, *u1x, *u1y, *u1z; const int* zs; };   // zs: charge state per particle or null
 
 // The end of the path and its stored global position: r1 = fl(r0 + dt vbar + lo) - lo, as move_one (decision 58), so the
 // current ends where the next step starts.
@@ -208,13 +208,14 @@ void pass_impl(Species& sp, const PassC c, const PV P, const cart3d::FieldViews 
             double Ed[3], B[3];
             G::template gather<RipCC, O>(FB, rm, c.ih, Ed, B);
             const double vxb[3] = {vb[1] * B[2] - vb[2] * B[1], vb[2] * B[0] - vb[0] * B[2], vb[0] * B[1] - vb[1] * B[0]};
-            for (int a = 0; a < 3; ++a) u1[a] = u0[a] + c.qmdt * (Eb[a] + vxb[a]);
+            const double qm = P.zs ? c.qmdt * P.zs[p] : c.qmdt;
+            for (int a = 0; a < 3; ++a) u1[a] = u0[a] + qm * (Eb[a] + vxb[a]);
             P.u1x[p] = u1[0]; P.u1y[p] = u1[1]; P.u1z[p] = u1[2];
         }
         vbar(u0, u1, vb);
         path_end(r0, vb, c, xg, r1);
         if (mode == 0) {
-            const double qw = c.qw0 * P.w[p];
+            const double qw = c.qw0 * P.w[p] * (P.zs ? P.zs[p] : 1);
             const double coef[3] = {qw * c.ih[1] * c.ih[2], qw * c.ih[0] * c.ih[2], qw * c.ih[0] * c.ih[1]};
             deposit_path<G, O>(FD, r0, r1, c.ih, c.nseg, coef);
         } else {
@@ -232,11 +233,12 @@ void wp2_impl(const Species& sp, const Domain& d, const FV R) {
     const double *X = s.ptr<double>(Species::X), *Y = s.ptr<double>(Species::Y), *Z = s.ptr<double>(Species::Z);
     const double *UX = s.ptr<double>(Species::UX), *UY = s.ptr<double>(Species::UY), *UZ = s.ptr<double>(Species::UZ);
     const double* W = s.ptr<double>(Species::W);
+    const int* ZS = s.zslot >= 0 ? s.ptr<int>(s.zslot) : nullptr;
     par_for(long(sp.size()), [=] HD(long p) {
         const double ih[3] = {ih0, ih1, ih2};
         const double r[3] = {X[p] - lo0, Y[p] - lo1, Z[p] - lo2};
         const double g = sqrt(1.0 + UX[p] * UX[p] + UY[p] * UY[p] + UZ[p] * UZ[p]);
-        G::template deposit_rho<RipCC, O>(R, r, ih, f * W[p] / g);
+        G::template deposit_rho<RipCC, O>(R, r, ih, f * W[p] * (ZS ? double(ZS[p]) * ZS[p] : 1.0) / g);
     });
 }
 
@@ -343,7 +345,8 @@ void implicit_mover_step(Simulation& s) {
         if (M.u1[i].size() < 3 * n || M.u1[i].size() == 0) M.u1[i].resize(3 * n + 3);
         double* U = M.u1[i].data();
         PV v{sp.ptr<double>(Species::X), sp.ptr<double>(Species::Y), sp.ptr<double>(Species::Z), sp.ptr<double>(Species::UX),
-             sp.ptr<double>(Species::UY), sp.ptr<double>(Species::UZ), sp.ptr<double>(Species::W), U, U + n, U + 2 * n};
+             sp.ptr<double>(Species::UY), sp.ptr<double>(Species::UZ), sp.ptr<double>(Species::W), U, U + n, U + 2 * n,
+             sp.zslot >= 0 ? sp.ptr<int>(sp.zslot) : nullptr};
         const double *ux = v.ux, *uy = v.uy, *uz = v.uz;
         par_for(long(n), [=] HD(long p) { U[p] = ux[p]; U[n + p] = uy[p]; U[2 * n + p] = uz[p]; });
         pv[i] = v;

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <utility>
 #include <string>
 #include <vector>
 #include "ionization.hpp"          // ion_mix, ion_uniform (counter-based random numbers)
@@ -53,6 +54,12 @@ struct QedConfig {
     // pair_positrons (both empty: no pairs)
     std::string pair_e, pair_p;
     bool pair_selection = true;                // the photon Stokes vector changes without a decay (dichroism of the vacuum)
+    bool photon_pol = true;                    // photon_polarization = false: photons stored unpolarized and no selection, as GUINEA-PIG
+                                               // (a comparison switch; the lepton spin and the emission rates are unchanged; decision 126)
+    // pair_radiation (decision 128): the pair species radiate (and their photons decay) also when qed.species does not list
+    // them: they are added to `species` (pair_added says which). false: an explicit choice, warned at the start.
+    bool pair_radiation = true;
+    std::vector<std::string> pair_added;
     bool pairs() const { return !pair_e.empty(); }
 };
 
@@ -161,6 +168,7 @@ struct QedK {
     bool pure = false, flip = true, spin = false;
     double ph_min = 0;                         // photon threshold (m c^2)
     bool photons = false;                      // a photon species: the photons above ph_min go into it
+    bool unpol = false;                        // photon_polarization = false: the stored photons get xi = 0 (decision 126)
     double lu0 = 0, dlu = 1, le0 = 0, dle = 1; // spectra: bin = (ln u - lu0) / dlu, (ln eps - le0) / dle
     int bins = 0;
     // boosted frame (decision 117): photon energies of the tallies, the spectra and the threshold ph_min in the lab,
@@ -294,7 +302,8 @@ HD inline int qed_emit(const QedK& K, const QedOut& O, const double E[3], const 
                     O.X[q] = x[0]; O.Y[q] = x[1]; O.Z[q] = x[2];
                     O.UX[q] = eph * ev[0]; O.UY[q] = eph * ev[1]; O.UZ[q] = eph * ev[2];
                     O.W[q] = w;
-                    O.XI1[q] = xi[0]; O.XI2[q] = xi[1]; O.XI3[q] = xi[2];
+                    if (K.unpol) { O.XI1[q] = 0; O.XI2[q] = 0; O.XI3[q] = 0; }
+                    else { O.XI1[q] = xi[0]; O.XI2[q] = xi[1]; O.XI3[q] = xi[2]; }
                     O.P0[q] = e1[0]; O.P1[q] = e1[1]; O.P2[q] = e1[2];
                     if (O.ID) { const unsigned long long id = ion_mix(kk + 7); O.ID[q] = (long long)(id == 0 ? 1 : id); }
                     atomic_add(O.tot + 6, w * elab);
@@ -449,6 +458,10 @@ QedConfig qed_from_deck(const Deck& d, double lambda0);
 SpinConfig spin_from_deck(const Deck& d, const std::string& block);
 void qed_check(const Config& c);
 void qed_summary(FILE* f, const Config& c);
+// decision 128: deck settings that leave QED physics out (species index or -1, message); qed_warnings prints them with the
+// macro-particle counts (collective, after Simulation::init; rank 0 writes to f)
+std::vector<std::pair<int, std::string>> qed_deck_warnings(const Config& c);
+void qed_warnings(Simulation& s, FILE* f);
 // true if the species needs the push / move split (spin or emitting; decision 15)
 bool qed_split(const Config& c, size_t species);
 bool qed_active(const Config& c);              // any species with spin or emission

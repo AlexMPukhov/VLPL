@@ -22,6 +22,8 @@ void test_profile(Comm& comm);             // tests/test_profile.cpp
 void test_deck(Comm& comm);                // tests/test_deck.cpp (common input standard)
 void test_beam(Comm& comm);                // tests/test_beam.cpp
 void test_diag(Comm& comm);                // tests/test_diag.cpp
+void test_lumi(Comm& comm);                // tests/test_lumi.cpp
+void test_free_space(Comm& comm);          // tests/test_free_space.cpp
 void test_pml(Comm& comm);                 // tests/test_pml.cpp
 void test_laser(Comm& comm);               // tests/test_laser.cpp
 void test_openpmd(Comm& comm);             // tests/test_openpmd.cpp
@@ -54,7 +56,10 @@ void test_dielectric3d(Comm& comm);         // tests/test_dielectric3d.cpp (Cart
 void test_medium(Comm& comm);              // tests/test_medium.cpp (O7 linear media)
 void test_medium2(Comm& comm);             // tests/test_medium2.cpp (O7: deck, particles, RZ, parabolic mirror)
 void test_bound(Comm& comm);               // tests/test_bound.cpp (O7 model = bound: Maxwell-Bloch atoms, decision 85)
+void test_analytic(Comm& comm);           // tests/test_analytic.cpp (analytic lasers, bunching; decision 129)
 void test_ionization(Comm& comm);         // tests/test_ionization.cpp (field ionization, decision 86)
+void test_plasma_state(Comm& comm);       // tests/test_plasma_state.cpp (plasma state from a file, decision 130)
+void test_hybrid(Comm& comm);             // tests/test_hybrid.cpp (hybrid fluid markers, decision 132)
 void test_boost(Comm& comm);               // tests/test_boost.cpp (boosted frame, decision 87)
 void test_boost_antenna(Comm& comm);       // tests/test_boost_antenna.cpp (lab-fixed laser antenna, decision 89)
 void test_overlap(Comm& comm);             // tests/test_overlap.cpp (multi-GPU migration, guard exchange, split push; decision 92)

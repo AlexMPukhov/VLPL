@@ -87,6 +87,7 @@ public:
     double charge_max = 1;
     double lost_count = 0, lost_charge = 0;      // particles removed in the absorbing layers and their charge q w Z (local; absorber_particles.cpp)
     double lost_energy = 0;                      // w m (gamma - 1) of the particles removed at open edges or the RZ wall (local)
+    double reach_count = 0, reach_weight = 0;    // numerics.reach_perp: macro-particles removed and their sum w (local; decision 128)
 private:
     template <class T> void check(int s) const {
         if (s < 0 || s >= n_attr() || info_[s].type != AttrOf<T>::t) bad_access(s);

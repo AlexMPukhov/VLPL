@@ -1,5 +1,48 @@
 #include "laser.hpp"
 #include "laser_file.hpp"
+#include <memory>
+#include <stdexcept>
+
+// envelope tables (laser.envelope = plasma_state): host vectors and device copies, kept for the whole run
+namespace {
+struct EnvTable {
+    std::vector<double> t, l;
+    Buf<double> dt, dl;
+    bool up = false;
+};
+std::vector<std::unique_ptr<EnvTable>>& env_tables() {
+    static auto* v = new std::vector<std::unique_ptr<EnvTable>>;   // never freed (device memory past the CUDA context)
+    return *v;
+}
+EnvTable* env_find(const LaserConfig& L) {
+    for (auto& e : env_tables()) if (e->t.data() == L.envt_h) return e.get();
+    return nullptr;
+}
+}  // namespace
+
+void laser_envelope_register(LaserConfig& L, const std::vector<double>& t, const std::vector<double>& lnf) {
+    if (t.size() < 2 || t.size() != lnf.size()) throw std::runtime_error("laser envelope: at least two points");
+    for (size_t i = 1; i < t.size(); ++i)
+        if (!(t[i] > t[i - 1])) throw std::runtime_error("laser envelope: the times must increase");
+    auto e = std::make_unique<EnvTable>();
+    e->t = t; e->l = lnf;
+    L.nenv = int(t.size());
+    L.envt_h = e->t.data(); L.envl_h = e->l.data();
+    L.envt = L.envt_h; L.envl = L.envl_h;              // CPU builds: the host copy is the device copy
+    env_tables().push_back(std::move(e));
+}
+
+void laser_envelope_device(LaserConfig& L) {
+    if (!L.nenv) return;
+    EnvTable* e = env_find(L);
+    if (!e) throw std::runtime_error("laser envelope: table not registered");
+    if (!e->up) {
+        e->dt.resize(e->t.size()); e->dt.from_host(e->t.data(), 0, e->t.size());
+        e->dl.resize(e->l.size()); e->dl.from_host(e->l.data(), 0, e->l.size());
+        e->up = true;
+    }
+    L.envt = e->dt.data(); L.envl = e->dl.data();
+}
 
 // The left guard layer i = -1 at time t_n holds the wave that enters cell 0 at t_{n+1}:
 // T(0)^{n+1} = T(-1)^n, so E_pol(-1) = a(t_n + dt) with the B of a wave moving along +x.
@@ -48,6 +91,7 @@ void add_laser_inflow(BoundaryHooks& hooks, const std::vector<LaserConfig>& lase
     std::vector<LaserConfig> on;
     for (const LaserConfig& L : lasers)
         if (L.enabled && L.tfsf_x < 0 && !L.antenna) on.push_back(L);   // TFSF lasers: their plane (tfsf.cpp); antenna: boost_antenna.cpp
+    for (LaserConfig& L : on) laser_envelope_device(L);
     if ((on.empty() && files.empty()) || comm.nbr[0][0] >= 0) return;
     const Domain* dp = &d;                  // the simulation's domain: the hook sees the window shift
     hooks.inflow.push_back([on, files, dp](Fields& f, double t) {

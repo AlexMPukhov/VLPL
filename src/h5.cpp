@@ -139,7 +139,11 @@ bool has_attr(hid_t obj, const std::string& name) { return H5Aexists(obj, name.c
 std::string attr_string(hid_t obj, const std::string& name) {
     Id a(H5Aopen(obj, name.c_str(), H5P_DEFAULT), ("no attribute " + name).c_str());
     Id t(H5Aget_type(a), "attribute type");
-    if (H5Tget_class(t) != H5T_STRING || H5Tis_variable_str(t) > 0) fail("attribute " + name + " is no fixed-length string");
+    if (H5Tget_class(t) != H5T_STRING) fail("attribute " + name + " is no string");
+    if (H5Tis_variable_str(t) > 0) {   // variable-length strings (h5py writes them)
+        const std::vector<std::string> v = attr_strings(obj, name);
+        return v.empty() ? std::string() : v[0];
+    }
     std::vector<char> buf(H5Tget_size(t) + 1, '\0');
     chk(H5Aread(a, t, buf.data()), "read attribute " + name);
     return std::string(buf.data());
@@ -149,7 +153,21 @@ std::vector<std::string> attr_strings(hid_t obj, const std::string& name) {
     Id a(H5Aopen(obj, name.c_str(), H5P_DEFAULT), ("no attribute " + name).c_str());
     Id t(H5Aget_type(a), "attribute type");
     Id sp(H5Aget_space(a), "attribute space");
-    if (H5Tget_class(t) != H5T_STRING || H5Tis_variable_str(t) > 0) fail("attribute " + name + " is no fixed-length string");
+    if (H5Tget_class(t) != H5T_STRING) fail("attribute " + name + " is no string");
+    if (H5Tis_variable_str(t) > 0) {   // variable-length strings (h5py writes them): read into char*
+        const size_t m = size_t(H5Sget_simple_extent_npoints(sp));
+        Id mt(H5Tcopy(H5T_C_S1), "string type");
+        chk(H5Tset_size(mt, H5T_VARIABLE), "string type");
+        chk(H5Tset_cset(mt, H5Tget_cset(t)), "string type");   // UTF-8 (h5py) or ASCII: no conversion between them
+        std::vector<char*> p(m, nullptr);
+        chk(H5Aread(a, mt, p.data()), "read attribute " + name);
+        std::vector<std::string> v;
+        for (char* s : p) {
+            v.push_back(s ? std::string(s) : std::string());
+            if (s) H5free_memory(s);
+        }
+        return v;
+    }
     const size_t len = H5Tget_size(t), m = size_t(H5Sget_simple_extent_npoints(sp));
     std::vector<char> buf(len * m + 1, '\0');
     chk(H5Aread(a, t, buf.data()), "read attribute " + name);

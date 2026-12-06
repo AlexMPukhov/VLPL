@@ -903,6 +903,8 @@ int main(int argc, char** argv) {
     run("test_deck", [&] { test_deck(comm); });
     run("test_beam", [&] { test_beam(comm); });
     run("test_diag", [&] { test_diag(comm); });
+    run("test_lumi", [&] { test_lumi(comm); });
+    run("test_free_space", [&] { test_free_space(comm); });
     run("test_pml", [&] { test_pml(comm); });
     run("test_laser", [&] { test_laser(comm); });
     run("test_openpmd", [&] { test_openpmd(comm); });
@@ -939,9 +941,12 @@ int main(int argc, char** argv) {
     run("test_rz_dielectric", [&] { test_rz_dielectric(comm); });
     run("test_dielectric3d", [&] { test_dielectric3d(comm); });
     run("test_ionization", [&] { test_ionization(comm); });
+    run("test_analytic", [&] { test_analytic(comm); });
     run("test_qed", [&] { test_qed(comm); });
     run("test_collisions", [&] { test_collisions(comm); });
     run("test_pairs", [&] { test_pairs(comm); });
+    run("test_plasma_state", [&] { test_plasma_state(comm); });
+    run("test_hybrid", [&] { test_hybrid(comm); });
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "all passed", failures);
     comm.finalize();
     return failures ? 1 : 0;

@@ -1,7 +1,7 @@
 # Scripts and input decks of the iRIP paper
 
 A. Pukhov, T. C. Wilson, "Charge-conserving and implicit X-dispersionless Maxwell solvers for particle-in-cell
-simulations of laser-plasma interaction" (J. Comput. Phys., in preparation). This directory holds the verification
+simulations of laser-plasma interaction", arXiv:2612.01243 (2026), submitted to J. Comput. Phys. This directory holds the verification
 scripts cited in the paper, the input decks that are not already in `bench/` or `examples/`, the run, reduction and
 figure scripts. The data of the figures are in the supplementary material of the paper; the figure scripts read
 them from `../data/` relative to `scripts/`.

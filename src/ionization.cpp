@@ -8,6 +8,7 @@
 #include "fsutil.hpp"
 #include "geometry.hpp"
 #include "sim.hpp"
+#include "analytic_laser.hpp"
 #if RIP_GPU
 #include <cub/cub.cuh>
 #endif
@@ -182,6 +183,63 @@ void assign_ids(Species& sp, int index, unsigned long long salt) {
     });
 }
 
+// The new electron of level Zs[p] + j of ion p (index first + O[p] + j): at the tunnel exit of the field e at its birth, with the
+// ion's velocity and weight; gi: the energy factor of the boosted frame (1 in the lab); tb: birth time, spot: the analytic pulse
+// that ionized it (0: the grid field), z_birth the ion's position along the transport axis. Only with analytic lasers (TB, SP, ZB
+// null otherwise).
+struct IonFill {
+    double *EX, *EY, *EZ, *EUX, *EUY, *EUZ, *EW;
+    long long* EID;
+    double *J0, *J1, *JQ, *EIP, *EWK, *TB;
+    int* SP;
+    const double *X, *Y, *Z, *UX, *UY, *UZ, *W;
+    const long long* ID;
+    const int* Zs;
+    const IonLevel* L;
+    const int* O;
+    long first, jb;
+    double qe, dmax;
+    bool cur;
+    int* CAP;
+    double* ZB;                        // z_birth: the position along the transport axis (the ion's) at the birth
+
+    HD void put(long p, int j, const double e[3], double gi, double tb, int spot) const {
+        const double ex = e[0], ey = e[1], ez = e[2], e2 = ex * ex + ey * ey + ez * ez;
+        const IonLevel& lv = L[Zs[p] + j];
+        const long o = O[p];
+        const long q = first + o + j;
+        const double ip = gi * lv.ip;
+        double sc = 0;                                  // d = sc E
+        if (cur && e2 > 0) {
+            sc = ip / (qe * e2);
+            const double dl = fabs(sc) * sqrt(e2);
+            if (dl > dmax) { sc *= dmax / dl; atomic_inc(CAP); }
+        }
+        EX[q] = X[p] + sc * ex; EY[q] = Y[p] + sc * ey; EZ[q] = Z[p] + sc * ez;
+        EUX[q] = UX[p]; EUY[q] = UY[p]; EUZ[q] = UZ[p];
+        EW[q] = W[p];
+        if (EID) EID[q] = (long long)(ion_mix((unsigned long long)ID[p] ^ ion_mix(0xe1ec0000ULL + (unsigned long long)(Zs[p] + j))) | 1ULL);
+        if (TB) TB[q] = tb;
+        if (SP) SP[q] = spot;
+        if (ZB) ZB[q] = X[p];
+        EIP[o + j] = ip * W[p];
+        if (cur) {
+            const long b = jb + o + j;
+            J0[3 * b] = X[p]; J0[3 * b + 1] = Y[p]; J0[3 * b + 2] = Z[p];
+            J1[3 * b] = EX[q]; J1[3 * b + 1] = EY[q]; J1[3 * b + 2] = EZ[q];
+            JQ[b] = qe * W[p];
+            // the work of the displacement as stored (rounded positions)
+            EWK[o + j] = qe * W[p] * ((EX[q] - X[p]) * ex + (EY[q] - Y[p]) * ey + (EZ[q] - Z[p]) * ez);
+        } else EWK[o + j] = 0;
+    }
+};
+struct AnNoEvent { HD void operator()(int, double, const double*, int) const {} };
+struct AnFillEvent {
+    IonFill F;
+    long p;
+    HD void operator()(int j, double tb, const double* e, int spot) const { F.put(p, j, e, 1.0, tb, spot); }
+};
+
 void ionize_species(Simulation& s, Ionization& I, IonSpecies& e) {
     Species& ion = s.species[size_t(e.ion)];
     Species& el = s.species[size_t(e.el)];
@@ -203,7 +261,18 @@ void ionize_species(Simulation& s, Ionization& I, IonSpecies& e) {
     const double* Bf = rest ? I.bf.data() : nullptr;
     const double *UX = ion.ptr<double>(Species::UX), *UY = ion.ptr<double>(Species::UY), *UZ = ion.ptr<double>(Species::UZ);
     int* C = I.cnt.data();
+    // analytic lasers (analytic_laser.hpp): an ion near a pulse samples its levels in sub-steps with the analytic field added
+    const AnView A = analytic_view();
+    const bool an = A.na > 0 && !rest;
+    const double ta = s.t - 0.5 * dt, tz = s.t + 0.5 * dt;
+    const double *X = ion.ptr<double>(Species::X), *Y = ion.ptr<double>(Species::Y), *Z = ion.ptr<double>(Species::Z);
     par_for(n, [=] HD(long p) {
+        if (an) {
+            const double x[3] = {X[p], Y[p], Z[p]};
+            int nl[AN_NEAR];
+            const int m = A.near(x, ta, tz, nl);
+            if (m) { C[p] = an_ion_sample(A, nl, m, L, Zs[p], zmax, x, E + 3 * p, ion_mix(ks ^ ion_mix((unsigned long long)ID[p])), AnNoEvent{}); return; }
+        }
         if (rest) {          // boosted frame: |E| in the ion's rest frame over its proper time dt / gamma
             double g;
             const double a = ion_rest_field(E + 3 * p, Bf + 3 * p, UX[p], UY[p], UZ[p], g);
@@ -222,7 +291,6 @@ void ionize_species(Simulation& s, Ionization& I, IonSpecies& e) {
     double *EX = el.ptr<double>(Species::X), *EY = el.ptr<double>(Species::Y), *EZ = el.ptr<double>(Species::Z);
     double *EUX = el.ptr<double>(Species::UX), *EUY = el.ptr<double>(Species::UY), *EUZ = el.ptr<double>(Species::UZ);
     double* EW = el.ptr<double>(Species::W);
-    const double *X = ion.ptr<double>(Species::X), *Y = ion.ptr<double>(Species::Y), *Z = ion.ptr<double>(Species::Z);
     const double* W = ion.ptr<double>(Species::W);
     // with collisions the new electrons get their id at birth from the ion's id and the level (collisions.hpp: the shuffle in a
     // cell must not depend on positions that differ at round-off between decompositions)
@@ -238,38 +306,27 @@ void ionize_species(Simulation& s, Ionization& I, IonSpecies& e) {
     const bool cur = e.current;
     Buf<int> capb(1);
     int* CAP = capb.data();
+    const int tbs = el.slot("t_birth"), sps = el.slot("spot"), zbs = el.slot("z_birth");
+    const IonFill FL{EX, EY, EZ, EUX, EUY, EUZ, EW, EID, J0, J1, JQ, EIP, EWK, tbs >= 0 ? el.ptr<double>(tbs) : nullptr,
+                     sps >= 0 ? el.ptr<int>(sps) : nullptr, X, Y, Z, UX, UY, UZ, W, ID, Zs, L, O, first, jb, qe, dmax, cur, CAP,
+                     zbs >= 0 ? el.ptr<double>(zbs) : nullptr};
     par_for(n, [=] HD(long p) {
         const int c = C[p];
         if (c == 0) return;
-        const double ex = E[3 * p], ey = E[3 * p + 1], ez = E[3 * p + 2], e2 = ex * ex + ey * ey + ez * ez;
-        const long o = O[p];
+        if (an) {
+            const double x[3] = {X[p], Y[p], Z[p]};
+            int nl[AN_NEAR];
+            const int m = A.near(x, ta, tz, nl);
+            if (m) {
+                an_ion_sample(A, nl, m, L, Zs[p], zmax, x, E + 3 * p, ion_mix(ks ^ ion_mix((unsigned long long)ID[p])), AnFillEvent{FL, p});
+                Zs[p] += c;
+                return;
+            }
+        }
         // boosted frame: the field pays (gamma_i + u . S_r) I_k, the rest-frame 4-momentum (I_k, I_k S_r) of the tunnel-exit
         // dipole seen from this frame (ion_energy_factor; gamma (1 - beta) I_k for a forward laser)
         const double gi = rest ? ion_energy_factor(E + 3 * p, Bf + 3 * p, UX[p], UY[p], UZ[p]) : 1.0;
-        for (int j = 0; j < c; ++j) {
-            const IonLevel& lv = L[Zs[p] + j];
-            const long q = first + o + j;
-            const double ip = rest ? gi * lv.ip : lv.ip;
-            double sc = 0;                                  // d = sc E
-            if (cur && e2 > 0) {
-                sc = ip / (qe * e2);
-                const double dl = fabs(sc) * sqrt(e2);
-                if (dl > dmax) { sc *= dmax / dl; atomic_inc(CAP); }
-            }
-            EX[q] = X[p] + sc * ex; EY[q] = Y[p] + sc * ey; EZ[q] = Z[p] + sc * ez;
-            EUX[q] = UX[p]; EUY[q] = UY[p]; EUZ[q] = UZ[p];
-            EW[q] = W[p];
-            if (EID) EID[q] = (long long)(ion_mix((unsigned long long)ID[p] ^ ion_mix(0xe1ec0000ULL + (unsigned long long)(Zs[p] + j))) | 1ULL);
-            EIP[o + j] = ip * W[p];
-            if (cur) {
-                const long b = jb + o + j;
-                J0[3 * b] = X[p]; J0[3 * b + 1] = Y[p]; J0[3 * b + 2] = Z[p];
-                J1[3 * b] = EX[q]; J1[3 * b + 1] = EY[q]; J1[3 * b + 2] = EZ[q];
-                JQ[b] = qe * W[p];
-                // the work of the displacement as stored (rounded positions)
-                EWK[o + j] = qe * W[p] * ((EX[q] - X[p]) * ex + (EY[q] - Y[p]) * ey + (EZ[q] - Z[p]) * ez);
-            } else EWK[o + j] = 0;
-        }
+        for (int j = 0; j < c; ++j) FL.put(p, j, E + 3 * p, gi, ta, 0);
         Zs[p] += c;
     });
     if (cur) I.nj += total;

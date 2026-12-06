@@ -27,7 +27,9 @@ the choices, run it and read the result. Work in this order.
    - the driver: laser (wavelength, a0 or intensity, spot, duration, polarization, focus, angle of incidence) or
      beam (species, energy, charge, sizes);
    - the target: density and profile (gas, ramp, foil with or without pre-plasma, structure), species, whether
-     ionization, collisions or QED matter;
+     ionization, collisions or QED matter; a pre-plasma computed by a hydro code comes in as a plasma state file
+     (`plasma_state.file`, ion species with `element` and `species.plasma_state`; check the load with
+     `tools/plasma_state_check.py`, resolve the scale length at n_c that the check prints);
    - what is to be measured (wake field, beam energy and emittance, reflected light and harmonics, charge states,
      photon spectra, energy balance);
    - the propagation length or duration, and accuracy against cost (first look or production).
@@ -104,6 +106,7 @@ Times are for the deck as shipped; get the time of your own deck from a smoke ru
 | `examples/lwfa_window.deck` | laser wakefield, 3D | the 3D twin of rz_lwfa; slices and a movie |
 | `examples/rz_lwfa_boost.deck` | boosted frame | rz_lwfa at gamma = 2 with `boost` and `lab_diagnostics`, implicit solver |
 | `examples/rz_ionization.deck` | field ionization | a0 = 2 pulse ionizes nitrogen to N5+ / N6+ (ADK), electrons created with the ionization current |
+| `examples/rz_side_injection.deck` | analytic lasers, bunching | crossed 266 nm pulses (`analytic_laser.direction`, never on the grid, sub-stepped `analytic_laser.substeps`) ionize helium at two spots; `bunching.wavelengths` or a scan gives the bunching per `analytic_laser.spot` |
 | `examples/collisions_2d.deck` | collisions, impact ionization | dense Al plasma, hot electrons relax on the ions and ionize Al3+ |
 | `examples/qed_collision.deck` | QED and spin | 1 GeV polarized electrons against an a0 = 100 pulse: photon emission, spin, Stokes vectors |
 | `examples/solid_target.deck` | solid target | p-polarized pulse at 45 deg on a tilted 30 n_c foil with pre-plasma; reflected field recorded |

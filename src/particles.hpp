@@ -38,6 +38,12 @@ void push_only(Species& s, const Fields& f, const Domain& d, Pusher pusher, int 
 // Gather and push only (no move): u^{n-1/2} -> u^{n+1/2}; EB gets per particle E^n, B^n at x^n and u^{n-1/2} (9 doubles;
 // zero for the entry columns of a moving window, which are not pushed). The move and deposit follow with Pusher::None.
 void push_store(Species& s, Fields& f, const Domain& d, Pusher pusher, int order, double* EB);
+// numerics.beam_split (decision 126). fixed: every particle gathers from fp and deposits into fm (the sets of its species,
+// Simulation::split_route). Not fixed (by direction, the photons): a particle moving along +x (ux >= 0) gathers from fm and
+// deposits into fp, one moving along -x gathers from fp and deposits into fm (the direction before the push for the gather,
+// after it for the deposit). The global (atomic) deposit.
+void push_and_deposit_split(Species& s, Fields& fp, Fields& fm, const Domain& d, Pusher pusher, int order, bool fixed);
+void push_store_split(Species& s, Fields& fp, Fields& fm, const Domain& d, Pusher pusher, int order, double* EB, bool fixed);
 void deposit_rho(const Species& s, Field& rho, const Domain& d, int order);           // adds; caller reduces
 // only the particles with x0 <= x < x1 (the window's entering columns, decision 91)
 void deposit_rho(const Species& s, Field& rho, const Domain& d, int order, double x0, double x1);

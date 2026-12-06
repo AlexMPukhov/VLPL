@@ -382,7 +382,7 @@ void Simulation::setup_rz() {
 }
 
 // Gauss-Legendre points and weights of order n on [0, 1]
-static void gauss_legendre(int n, std::vector<double>& x, std::vector<double>& w) {
+void gauss_legendre(int n, std::vector<double>& x, std::vector<double>& w) {
     x.assign(size_t(n), 0.0); w.assign(size_t(n), 0.0);
     for (int i = 0; i < n; ++i) {
         double t = std::cos(M_PI * (i + 0.75) / (n + 0.5)), dp = 0;
@@ -414,6 +414,11 @@ void Simulation::load_rz(const SpeciesConfig& sc, Species& s, int index, int i0,
 void Simulation::load_rz_cells(const SpeciesConfig& sc, Species& s, int index, long gi0, int nz, const Lattice& lat) {
     if (nz <= 0 || sc.photon) return;              // photons: filled by the qed block
     if (sc.density == 0) return;                       // an empty species (filled by ionization), as Cart3D's load_cells
+    if (!sc.pstate.empty()) {                          // from the plasma state file (plasma_state.cpp)
+        const double f = plasma_state_load(*this, size_t(index), gi0, nz);
+        if (size_t(index) < peak_.size()) peak_[size_t(index)] = std::max(peak_[size_t(index)], f);
+        return;
+    }
     const int pz = sc.ppc[0], pr = sc.ppc[1], pt = sc.ppc[2];
     const double dz = dom.h[0];
     const RadialGrid& rg = rz->grid();

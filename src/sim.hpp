@@ -8,10 +8,13 @@
 #include "deck.hpp"
 #include "expr.hpp"
 #include "fields.hpp"
+#include "free_space.hpp"
 #include "beam_diag.hpp"
+#include "lumi.hpp"
 #include "laser.hpp"
 #include "laser_file.hpp"
 #include "medium.hpp"
+#include "hybrid.hpp"
 #include "openpmd.hpp"
 #include "particles.hpp"
 #include "pipeline.hpp"
@@ -32,6 +35,9 @@
 #include "external.hpp"
 #include "beam_import.hpp"
 #include "wake.hpp"
+#include "analytic_laser.hpp"
+#include "bunching.hpp"
+#include "plasma_state.hpp"
 
 struct SpeciesConfig {
     std::string name;
@@ -58,7 +64,11 @@ struct SpeciesConfig {
     SpinConfig spin;                             // spin = sx sy sz: attributes s0 s1 s2, T-BMT (qed.hpp, decision 93)
     bool photon = false;                         // kind = photon: q = 0, empty at the start, filled by qed.photons
     double q2() const { return ion.on || ion.states ? double(ion.zmax) * ion.zmax : q * q; }   // q^2 for the omega_p checks (the highest state)
-    double wp2_electrons() const { return ion.on || ion.states ? density * (ion.zmax - ion.z0) : 0.0; }   // the electrons it can free (n_c)
+    // the electrons it can free (n_c); a plasma-state species: none (its electrons are loaded and counted in their species)
+    double wp2_electrons() const { return (ion.on || ion.states) && pstate.empty() ? density * (ion.zmax - ion.z0) : 0.0; }
+    // plasma_state = <species in the file> | electrons (plasma_state.hpp, decision 130): density, charge state, temperature
+    // and drift from the file of the block plasma_state; density is then 1 (the weights carry n / n_c)
+    std::string pstate;
     // boosted frame (boost.hpp): 1 a plasma at rest in the lab (fed through the injection plane), 2 a beam (loaded once,
     // ballistic map from the lab time beam_t0, lab velocity beam_v); u0_lab the deck's momentum (u0 is then the boosted one)
     int boost_kind = 0;
@@ -109,6 +119,14 @@ struct Config {
     bool filter_local = false;                   // numerics.filter = local (Cart3D decision 64, RZ 54) instead of projection (69, 70)
     bool beam_steady = true;                     // numerics.beam_init = steady (RIP-CC: the discrete steady state of the self_field
                                                  // beam, decision 99) | gauss (the Gauss-law field, decision 24; iRIP and Yee always)
+    int reach_perp = 0;                          // numerics.reach_perp: cap of the transverse move per step in cells (0: c dt / h; decision 126)
+    bool beam_local = false;                     // numerics.beam_init = local: the per-mode clamp (slice-local field) with any solver (decision 126)
+    bool slice_neutral = false;                  // numerics.slice_neutral: open x, periodic y, z: the y-z mean of J removed per
+                                                 // x slice each step, no Ex sheet field in the self_field init (decision 126)
+    bool beam_split = false;                     // numerics.beam_split: two field sets by the direction of motion; a particle moving
+                                                 // along +x (ux >= 0) feels only the field of the -x movers and vice versa (decision 126)
+    bool free_space = false;                     // numerics.free_space: with beam_split, the field each beam feels is that of
+                                                 // open transverse boundaries (free_space.hpp, decision 127)
     bool filter_binomial = true;                 // numerics.filter = binomial (the default): every component smoothed (decision 91); filter_local wins
     Solver solver = Solver::RipCC;               // numerics.solver (docs/specs/yee.md)
     double cfl = 0.98;                           // Yee: c dt / (1/hx^2 + 1/hy^2 + 1/hz^2)^{-1/2}
@@ -126,6 +144,7 @@ struct Config {
     enum class Deposit { Auto, Global, Tiled, Box } deposit = Deposit::Auto;   // docs/specs/tile_deposit.md
     std::vector<SpeciesConfig> species;
     // O7 (docs/specs/linear_medium.md, decision 84): blocks `medium [<name>]`, linear media without particles (irip, box)
+    HybridConfig hybrid;                         // block hybrid: fluid markers carrying the Drude medium (hybrid.hpp, decision 132)
     std::vector<MediumConfig> media;
     double medium_tol = 1e-10;                   // numerics.medium_tol: relative residual of the GMRES solve
     int medium_maxit = 200;                      // numerics.medium_maxit: GMRES iterations per step at most
@@ -150,6 +169,7 @@ struct Config {
     double slice_z = -1;                         // z of the x-y slice (code units), < 0: middle
     std::vector<std::string> slice_fields;       // Ex .. Bz, rho, n_<species>
     std::vector<BeamDiagConfig> diags;           // blocks `diagnostic <name>` (docs/specs/beam_diagnostics.md)
+    std::vector<LumiConfig> lumis;               // blocks `luminosity [<name>]` (docs/specs/luminosity.md)
     OpenPmdConfig openpmd;                       // output.openpmd_* (docs/specs/openpmd.md)
     XFluxConfig xflux;                           // output.xflux, xflux_every (docs/specs/xflux.md)
     std::vector<HFocusConfig> hfocus;            // blocks harmonic_focus [<name>] (docs/specs/harmonic_focus.md)
@@ -159,6 +179,9 @@ struct Config {
     // structure runs in Cart3D (docs/specs/structure3d.md, decision 102, src/structure.cpp)
     Metal3Config metal;                          // block metal: embedded perfect conductor (metal3d.hpp)
     std::vector<Quad> quads;                     // blocks quadrupole [<name>], quadrupole_lattice (external.hpp)
+    std::vector<AnalyticLaserConfig> analytic;   // blocks analytic_laser [<name>] (analytic_laser.hpp, decision 129)
+    std::vector<BunchingConfig> bunching;        // blocks bunching [<name>] (bunching.hpp)
+    PlasmaStateConfig pstate;                    // block plasma_state (plasma_state.hpp, decision 130)
     std::vector<WakeConfig> wakes;               // blocks wake [<name>] (wake.hpp)
     std::vector<SliceDiagConfig> slice_diags;    // blocks beam_slices [<name>]
     SideFluxConfig side_flux;                    // block side_flux
@@ -220,6 +243,7 @@ double rz_absorber_radius(const RadialGrid& g, int cells, int order, int mode);
 void rz_absorber_zero_currents(FieldsRZ& f, int cells);
 double rz_absorber_count(Species& sp, double rrm, double& count);
 void absorber_report(Simulation& s, FILE* f);
+void reach_report(Simulation& s, FILE* f);     // numerics.reach_perp: removed macro-particles per species (collective)
 std::unique_ptr<Operator> make_rz_plane_operator();   // RZ output.plane_z / axis_every (src/rz_sim.cpp)
 std::unique_ptr<Operator> make_front_layer_watch();   // dielectric + window: charged particles in the front layer (src/rz_sim.cpp)
 std::unique_ptr<Operator> make_rz_move_deposit_operator();   // RZ stage MoveDeposit with spin / QED (src/rz_sim.cpp)
@@ -255,16 +279,29 @@ public:
     Config cfg;
     Domain dom;
     Comm& comm;
-    Fields* fields = nullptr;                    // Cart3D
+    Fields* fields = nullptr;                    // Cart3D (numerics.beam_split: the sum of split_f, for the diagnostics)
+    // numerics.beam_split (decision 126): field sets by species: [0] the beams moving along +x (self_field species, u0_x >= 0),
+    // [1] the beams moving along -x, [2] the other charged species (pairs; only if there are any, else null)
+    std::unique_ptr<Fields> split_f[3];
+    std::vector<int> split_set;                  // per species: 0, 1 beam sets, 2 the rest, -1 neutral (photons: by direction)
+    void split_sum();                            // fields = the sum of the sets (E, B, J with the guards)
+    // the sets species i gathers from (g) and deposits into (d); fixed = false: by direction (neutral species)
+    void split_route(size_t i, Fields*& g, Fields*& d, bool& fixed);
+    void split_gather_begin();                   // before the push: the gather fields of the beams and of the rest
+    void split_gather_end();                     // after the deposit: the sets back to their own fields
+    std::unique_ptr<FreeSpace> free_space;       // numerics.free_space: the open-boundary correction per set (decision 127)
     FieldsRZ* rz = nullptr;                      // RZ (cfg.rz): fields per mode (src/rz_sim.cpp)
     std::vector<Species> species;
     std::shared_ptr<struct ImplicitMover> mover; // numerics.mover = implicit: its work arrays (implicit_mover.cpp)
     std::unique_ptr<Medium> medium;              // O7: blocks `medium` (medium.hpp); null: none
+    std::unique_ptr<Hybrid> hybrid;              // block hybrid (hybrid.hpp, decision 132); null: none
+    FILE* hybrid_f = nullptr;                    // dir/hybrid.txt (rank 0)
     std::shared_ptr<struct Ionization> ionization;   // field ionization (ionization.cpp); null: none
     std::shared_ptr<struct Qed> qed;             // spin and QED (qed.cpp); null: none
     std::shared_ptr<struct Collisions> collisions;   // binary collisions (collisions.cpp); null: none
     std::vector<char> split;                     // per species: pushed by qed_push in stage Push, moved in stage MoveDeposit (decision 15)
     std::shared_ptr<struct BoostAntenna> antenna;    // laser.injection = antenna in a boosted run (boost_antenna.cpp); null: none
+    std::shared_ptr<PlasmaStateData> pstate;     // block plasma_state: the file block of this rank during the initial load
     void setup_medium();                         // builds it (Cart3D and RZ) after the fields
     double medium_wp2_max = 0;                   // the largest wp^2 of the media (omega_p dt of the summary)
     FILE* medium_f = nullptr;                    // dir/medium.txt (rank 0)

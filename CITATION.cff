@@ -20,6 +20,9 @@ identifiers:
   - type: doi
     value: "10.5281/zenodo.24517961"
     description: "VLPL v1.1.0"
+  - type: doi
+    value: "10.5281/zenodo.24632455"
+    description: "VLPL v1.2.0"
 version: "1.2.0"
 date-released: "2026-11-28"
 keywords:
@@ -39,3 +42,17 @@ references:
     start: 109622
     year: 2020
     doi: "10.1016/j.jcp.2020.109622"
+  - type: article
+    authors:
+      - family-names: Pukhov
+        given-names: Alexander
+      - family-names: Wilson
+        given-names: Thomas C.
+    title: "Charge-conserving and implicit X-dispersionless Maxwell solvers for particle-in-cell simulations of laser-plasma interaction"
+    year: 2026
+    url: "https://arxiv.org/abs/2612.01243"
+    identifiers:
+      - type: other
+        value: "arXiv:2612.01243"
+        description: "arXiv preprint"
+    notes: "Submitted to Journal of Computational Physics"

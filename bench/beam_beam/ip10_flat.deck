@@ -1,0 +1,94 @@
+# 10 TeV e+e- IP, flat beams (He, Formenti, Gessner, Peskin, arXiv:2511.20912, Table 1; bench/beam_beam/README.md):
+# 5 TeV per beam, N = 5e9, eps_n 0.66 / 0.02 um, beta* 5 / 0.1 mm -> sigma_x 18.37 nm, sigma_y 0.452 nm, sigma_z 5 um.
+# Axes: x = beam axis, y = horizontal (sigma_x), z = vertical (sigma_y). The beams (beam_e.h5, beam_p.h5 from gen_beams.py
+# --d 20e-6) start with their centres at x = 20 and 60 um and meet at x = 40 um after 20 um.
+# Resolution as GUINEA-PIG's deck (n_x 180, n_y 600, n_z 210 over +-9 sigma_x, +-30 sigma_y, +-3.5 sigma_z): cells
+# sigma_x / 10, sigma_y / 10 and c dt = sigma_z / 30. iRIP: h_z / c dt = 2.7e-4 (no Courant limit).
+#   vlpl ip10_flat.deck [grid.nx=... overrides]
+grid {
+  lambda0    = 1 um
+  nx         = 480             # 80 um
+  ny         = 180             # +-9 sigma_x, periodic
+  nz         = 600             # +-30 sigma_y, periodic
+  dx         = 0.1666667 um    # sigma_z / 30
+  dy         = 1.8365 nm       # sigma_x / 10
+  dz         = 0.04521 nm      # sigma_y / 10
+  boundary_x = open
+  t_end      = 133.4 fs        # 40 um: the bunches 6 sigma_z apart again after the collision
+}
+
+numerics {
+  solver        = irip
+  slice_neutral = true         # no sheet field of the net charge per slice (decision 126)
+  beam_split    = true         # each direction feels only the other's field, as GUINEA-PIG (decision 126)
+  reach_perp    = 4            # guards for 4 cells of transverse move per step; faster particles removed (decision 126)
+  filter_passes = 2            # binomial current filter along x: removes the near-Nyquist wake of iRIP (decision 126)
+  filter_axes   = x
+  free_space    = true         # open transverse boundaries for the field each beam feels (decision 127)
+  shape         = 2
+  seed          = 3
+}
+
+species eb {
+  file       = beam_e.h5
+  x_center   = 20 um
+  self_field = true
+}
+
+species pb {
+  file       = beam_p.h5
+  x_center   = 60 um
+  self_field = true
+}
+
+species photons {
+  kind = photon
+}
+
+species pair_e {
+  charge  = -1
+  mass    = 1
+  density = 0
+}
+
+species pair_p {
+  charge  = 1
+  mass    = 1
+  density = 0
+}
+
+qed {
+  species           = eb pb
+  photons           = photons
+  photon_min_energy = 1        # MeV (below 2 m c^2 no pairs)
+  pair_electrons    = pair_e
+  pair_positrons    = pair_p
+  spectrum_bins     = 200
+  spectrum_e_max    = 6e6      # MeV
+}
+
+luminosity {
+  species1 = eb
+  species2 = pb
+}
+
+diagnostic eb_out {
+  species   = eb
+  every     = 240
+  bins      = 200
+  e_max_mev = 6e6
+  particles = true
+}
+
+diagnostic pb_out {
+  species   = pb
+  every     = 240
+  bins      = 200
+  e_max_mev = 6e6
+  particles = true
+}
+
+output {
+  dir   = out_ip10
+  every = 240
+}

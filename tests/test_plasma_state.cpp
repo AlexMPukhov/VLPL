@@ -1,0 +1,677 @@
+// Plasma state from a file (docs/specs/plasma_state.md, decision 130). The test writes plasma state files of fields that the
+// bilinear (trilinear) interpolation of the reader reproduces exactly: densities linear in z and in |x|, |y|, r with their
+// kinks on grid points, a charge state linear in z. The reference is then the analytic field itself:
+//   P1 (RZ, mix): the ion number = the analytic integral (the loader's quadrature is exact for these profiles), sum Z w of
+//      the ions against the analytic integral (midpoint error of the z^2 term only), every point neutral (sum q w = 0 to
+//      round-off), the two macro-ions of a point carry Zbar(z) exactly, the drift and the thermal spreads (4 sigma).
+//   P2 (cartesian2d, round): every electron weight = n_e(point) dV with round(Zbar), the ions round(Zbar) exactly; the
+//      low-density cut removes exactly the points with n_e < min_density (the points enumerated here).
+//   P3 (Cart3D, mix): electron weights = sum Zbar n_i dV at every point, neutrality.
+//   P4: errors of the deck (no element, density with plasma_state, different ppc, no electrons).
+//   P6: hybrid markers from the file above hybrid.switch_density, particles below: the split, the marker state, wp^2.
+//   P7: markers back to particles below hybrid.return_density: electrons, ions, charge, momentum, T_e, T_i, energy.
+//   P5: laser.envelope = plasma_state: a0, waist, focus from the file; the envelope against the history; the field against
+//      the built-in Gaussian laser of the same pulse; refused decks.
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include "common.hpp"
+#include "sim.hpp"
+#ifdef RIP_HDF5
+#include "h5.hpp"
+
+namespace {
+const double LAM = 0.8e-6, C_SI = 299792458.0;
+double nc_si() {
+    const double w = 2 * M_PI * C_SI / LAM;
+    return 8.8541878128e-12 * 9.1093837015e-31 * w * w / (1.602176634e-19 * 1.602176634e-19);
+}
+// the analytic state (lengths in um; densities in n_c; T in eV; velocities in c)
+const double A_AL = 1.0, N_C = 0.2, Z_C = 4.6, TE = 100.0, TI = 20.0, VZ = 1e-3, VR = 2e-4;
+double nal(double z, double t1, double t2 = 0) { return A_AL * 0.5 * (1 + z / 2) * (1 - std::abs(t1) / 3) * (1 - std::abs(t2) / 3); }
+double zal(double z) { return 3.3 + 0.5 * z; }
+const double H_IPK = 2e22, H_TP = 100e-15, H_FW = 20e-15;   // laser history: W/m^2, s, s
+
+// axes of the file in data order (label, first point um, spacing um, points)
+struct Ax { std::string l; double x0, dx; int n; };
+
+void write_state(const std::string& path, const std::vector<Ax>& ax, bool rz, bool with_history = true) {
+    h5::Id f = h5::create_file(path);
+    for (auto kv : {std::make_pair("openPMD", "1.1.0"), std::make_pair("basePath", "/data/%T/"),
+                    std::make_pair("meshesPath", "meshes/"), std::make_pair("iterationEncoding", "fileBased"),
+                    std::make_pair("iterationFormat", "state_%T.h5"), std::make_pair("software", "test_plasma_state")})
+        h5::attr(f, kv.first, kv.second);
+    h5::attr(f, "openPMDextension", 0u);
+    h5::Id it = h5::group(f, "data/0");
+    h5::attr(it, "time", 0.0); h5::attr(it, "dt", 0.0); h5::attr(it, "timeUnitSI", 1.0);
+    // laser history (P5): a Gaussian of intensity FWHM 20 fs peaking at 100 fs at the focus z = 1.5 um, floor 1e-12, every
+    // 0.2 fs; peak 2e18 W/cm^2, waist 3 um
+    if (with_history) {
+        h5::Id g = h5::group(it, "laserHistory");
+        std::vector<double> t, I;
+        for (int k = 0; k <= 1500; ++k) {
+            t.push_back(0.2e-15 * k);
+            I.push_back(H_IPK * (1e-12 + std::exp(-4 * std::log(2.0) * std::pow((t.back() - H_TP) / H_FW, 2))));
+        }
+        const std::vector<hsize_t> n{hsize_t(t.size())};
+        h5::Id ts = h5::dataset<double>(g, "time", n);
+        h5::write(ts.get(), t.data(), {0}, n);
+        h5::attr(ts, "unitSI", 1.0);
+        h5::Id is = h5::dataset<double>(g, "intensity", n);
+        h5::write(is.get(), I.data(), {0}, n);
+        h5::attr(is, "unitSI", 1.0);
+        h5::attr(g, "peakIntensity", H_IPK);
+        h5::attr(g, "wavelength", LAM);
+        h5::attr(g, "waist", 3e-6);
+        h5::attr(g, "focus", 1.5e-6);
+    }
+    h5::Id me = h5::group(it, "meshes");
+    std::vector<hsize_t> dims;
+    std::vector<std::string> lab;
+    std::vector<double> sp, off;
+    size_t tot = 1;
+    for (const Ax& a : ax) { dims.push_back(hsize_t(a.n)); lab.push_back(a.l); sp.push_back(a.dx); off.push_back(a.x0); tot *= size_t(a.n); }
+    auto attrs = [&](hid_t o, std::vector<double> ud, double usi, bool comp) {
+        if (!comp) {
+            h5::attr(o, "geometry", "cartesian"); h5::attr(o, "dataOrder", "C"); h5::attr(o, "axisLabels", lab);
+            h5::attr(o, "gridSpacing", sp); h5::attr(o, "gridGlobalOffset", off); h5::attr(o, "gridUnitSI", 1e-6);
+            h5::attr(o, "timeOffset", 0.0); ud.resize(7, 0.0); h5::attr(o, "unitDimension", ud);
+        }
+        if (usi > 0) { h5::attr(o, "unitSI", usi); h5::attr(o, "position", std::vector<double>(ax.size(), 0.0)); }
+    };
+    // value of a record at grid point (index list) through the coordinates z, t1, t2
+    auto put = [&](hid_t parent, const std::string& name, std::function<double(double, double, double)> fn, std::vector<double> ud,
+                   double usi, bool comp, double scale) {
+        std::vector<double> v(tot);
+        for (size_t q = 0; q < tot; ++q) {
+            size_t r = q;
+            double c[3] = {0, 0, 0};
+            for (int k = int(ax.size()) - 1; k >= 0; --k) {
+                const size_t i = r % size_t(ax[size_t(k)].n);
+                r /= size_t(ax[size_t(k)].n);
+                c[k] = ax[size_t(k)].x0 + double(i) * ax[size_t(k)].dx;
+            }
+            v[q] = fn(c[0], ax.size() > 1 ? c[1] : 0.0, ax.size() > 2 ? c[2] : 0.0) * scale;
+        }
+        h5::Id ds = h5::dataset<double>(parent, name, dims);
+        h5::write(ds.get(), v.data(), std::vector<hsize_t>(ax.size(), 0), dims);
+        attrs(ds, ud, usi, comp);
+    };
+    const double nc = nc_si();
+    put(me, "Al_density", [](double z, double a, double b) { return nal(z, a, b); }, {-3}, 1.0, false, nc);
+    h5::attr(h5::open_dataset(me, "Al_density"), "element", "Al");
+    put(me, "Al_charge_state", [](double z, double, double) { return zal(z); }, {}, 1.0, false, 1);
+    put(me, "C_density", [](double, double, double) { return N_C; }, {-3}, 1.0, false, nc);
+    put(me, "C_charge_state", [](double, double, double) { return Z_C; }, {}, 1.0, false, 1);
+    put(me, "T_e", [](double, double, double) { return TE; }, {0, 0, 0, 0, 1}, 11604.518, false, 1);
+    put(me, "T_i", [](double, double, double) { return TI; }, {0, 0, 0, 0, 1}, 11604.518, false, 1);
+    h5::Id vg = h5::group(me, "velocity");
+    attrs(vg, {1, 0, -1}, 0, false);
+    put(vg, "z", [](double, double, double) { return VZ * C_SI; }, {}, 1.0, true, 1);
+    put(vg, rz ? "r" : "x", [](double, double t1, double) { return VR * t1 * C_SI; }, {}, 1.0, true, 1);
+}
+
+Config deck(const std::string& text) {
+    const char* p = "plasma_state_tmp.deck";
+    if (FILE* f = std::fopen(p, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+    return Config::from_deck(Deck::read(p));
+}
+
+struct Sums { double w = 0, qw = 0, aqw = 0; };
+double gsum(Comm& comm, double x) { comm.allreduce_sum(&x, 1); return x; }
+
+// P1: RZ, mix
+void p1(Comm& comm) {
+    write_state("ps_rz.h5", {{"z", -2, 0.1, 41}, {"r", 0, 0.1, 21}}, true);
+    Config c = deck(R"(
+grid { geometry = rz
+  lambda0 = 0.8 um
+  nz = 120
+  nr = 30
+  dz = 0.05 um
+  dr = 0.1 um
+  boundary_z = open
+  t_end = 0.1 fs }
+plasma_state { file = ps_rz.h5
+  z_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_z = 2
+  ppc_r = 2
+  ppc_theta = 4 }
+species C { element = C
+  plasma_state = C
+  ppc_z = 2
+  ppc_r = 2
+  ppc_theta = 4 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_z = 2
+  ppc_r = 2
+  ppc_theta = 4 }
+output { dir = out_plasma_state_rz
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    const double k0 = 2 * M_PI / 0.8;                               // 1/um
+    const double k3 = k0 * k0 * k0;
+    // analytic integrals over z in [-2, 2], r in [0, 2] (um), times k0^3 (code units)
+    const double nal_int = 2 * A_AL * 2 * M_PI * 10.0 / 9.0 * k3;
+    const double zn_int = A_AL / 2 * 2 * M_PI * 10.0 / 9.0 * (3.3 * 4 + 0.25 * 16.0 / 3.0) * k3;
+    const double c_int = N_C * 4 * 4 * M_PI * k3;
+    Sums S[3];
+    double maxpair = 0, mom[3][3] = {}, var_e = 0, var_i = 0, vr_dev = 0, vr_ref = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        Species& sp = s.species[i];
+        const auto X = sp.get(Species::X), Y = sp.get(Species::Y), Zc = sp.get(Species::Z), W = sp.get(Species::W);
+        const auto UX = sp.get(Species::UX), UY = sp.get(Species::UY), UZ = sp.get(Species::UZ);
+        std::vector<int> Z;
+        if (sp.zslot >= 0) Z = sp.get_as<int>(sp.zslot);
+        for (size_t p = 0; p < W.size(); ++p) {
+            const double q = Z.empty() ? sp.q : double(Z[p]);
+            S[i].w += W[p]; S[i].qw += q * W[p]; S[i].aqw += std::abs(q) * W[p];
+            mom[i][0] += W[p] * UX[p];
+            const double r = std::hypot(Y[p], Zc[p]);
+            if (r > 0 && i < 2) { const double ur = (UY[p] * Y[p] + UZ[p] * Zc[p]) / r; vr_dev += W[p] * ur; vr_ref += W[p] * VR * r / k0; }
+            if (i == 2) var_e += W[p] * (UY[p] * UY[p] + UZ[p] * UZ[p]);   // includes the tiny radial drift
+            if (i == 0) var_i += W[p] * (UX[p] - VZ) * (UX[p] - VZ);
+        }
+        if (i == 0)                                    // the macro-ions of one point are consecutive: mean Z = Zbar(z)
+            for (size_t p = 0; p + 1 < W.size(); ++p)
+                if (X[p] == X[p + 1] && Y[p] == Y[p + 1] && Zc[p] == Zc[p + 1]) {
+                    const double zb = (Z[p] * W[p] + Z[p + 1] * W[p + 1]) / (W[p] + W[p + 1]);
+                    maxpair = std::max(maxpair, std::abs(zb - zal(X[p] / k0 - 3)));
+                    ++p;
+                }
+    }
+    double tot[3][3], qall = 0, aall = 0;
+    for (int i = 0; i < 3; ++i) {
+        tot[i][0] = gsum(comm, S[i].w); tot[i][1] = gsum(comm, S[i].qw); tot[i][2] = gsum(comm, mom[i][0]);
+        qall += tot[i][1]; aall += gsum(comm, S[i].aqw);
+    }
+    maxpair = comm.allreduce_max(maxpair);
+    var_e = gsum(comm, var_e); var_i = gsum(comm, var_i);
+    vr_dev = gsum(comm, vr_dev); vr_ref = gsum(comm, vr_ref);
+    check("P1 RZ: Al ions = analytic integral", std::abs(tot[0][0] / nal_int - 1) < 1e-12, fmt("rel %.2e", tot[0][0] / nal_int - 1));
+    check("P1 RZ: C ions = analytic integral", std::abs(tot[1][0] / c_int - 1) < 1e-12, fmt("rel %.2e", tot[1][0] / c_int - 1));
+    check("P1 RZ: sum Z w of Al = analytic (midpoint error of z^2)", std::abs(tot[0][1] / zn_int - 1) < 1e-5,
+          fmt("rel %.2e", tot[0][1] / zn_int - 1));
+    check("P1 RZ: mean Z of C (mix 4 / 5) = 4.6", std::abs(tot[1][1] / tot[1][0] - Z_C) < 1e-12, fmt("dev %.2e", tot[1][1] / tot[1][0] - Z_C));
+    check("P1 RZ: neutral (sum q w / sum |q| w)", std::abs(qall) / aall < 1e-13, fmt("%.2e", std::abs(qall) / aall));
+    check("P1 RZ: the macro-ions of a point carry Zbar", maxpair < 1e-12, fmt("max dev %.2e", maxpair));
+    // drift: the mean u_z of the ions (thermal u ~ 3e-5) and electrons (u_th = 0.014)
+    const double ue = std::sqrt(TE / 510998.95), ui = std::sqrt(TI / 510998.95 / s.species[0].m);
+    const double ne_mac = gsum(comm, double(s.species[2].size())), ni_mac = gsum(comm, double(s.species[0].size()));
+    const double g = 1 / std::sqrt(1 - VZ * VZ);
+    check("P1 RZ: ion drift u_z", std::abs(tot[0][2] / tot[0][0] - g * VZ) < 4 * ui / std::sqrt(ni_mac / 2),
+          fmt("%.6e vs %.6e", tot[0][2] / tot[0][0], g * VZ));
+    check("P1 RZ: electron drift u_z", std::abs(tot[2][2] / tot[2][0] - g * VZ) < 4 * ue / std::sqrt(ne_mac / 8),
+          fmt("%.4e vs %.4e", tot[2][2] / tot[2][0], g * VZ));
+    // thermal spreads (weights unequal: a generous 4 sigma of an effective count of N / 8)
+    const double te = var_e / tot[2][0] / 2, ti = var_i / tot[0][0];
+    check("P1 RZ: electron <u_perp^2>/2 = T_e / m c^2", std::abs(te / (ue * ue) - 1) < 4 * std::sqrt(2.0 / (ne_mac / 8)),
+          fmt("ratio %.4f", te / (ue * ue)));
+    check("P1 RZ: ion <(u_z - u_f)^2> = T_i / m c^2", std::abs(ti / (ui * ui) - 1) < 4 * std::sqrt(2.0 / (ni_mac / 8)),
+          fmt("ratio %.4f", ti / (ui * ui)));
+    check("P1 RZ: radial flow v_r = 2e-4 r/um (ions)", std::abs(vr_dev / vr_ref - 1) < 0.1, fmt("ratio %.4f", vr_dev / vr_ref));
+}
+
+// enumerates the sampling points of a cartesian2d run (nx x ny cells, ppc 2 x 2) and their n_e (Zbar rounded or mixed)
+double ne_point(double zf, double xf, bool round) {
+    if (zf < -2 || zf > 2 || xf < -2 || xf > 2) return 0;
+    const double za = zal(zf), zr = round ? std::floor(za + 0.5) : za;
+    const double zc = round ? 5.0 : Z_C;
+    return nal(zf, xf) * zr + N_C * zc;
+}
+
+// P2: cartesian2d, round, min_density
+void p2(Comm& comm) {
+    write_state("ps_2d.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    const double cut = 2.5;
+    Config c = deck(R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 120
+  ny = 60
+  dx = 0.05 um
+  dy = 0.1 um
+  boundary_x = open
+  t_end = 0.1 fs }
+plasma_state { file = ps_2d.h5
+  charge_states = round
+  min_density = 2.5
+  x_origin = 3 um
+  y_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 2
+  ppc_y = 2 }
+species C { element = C
+  plasma_state = C
+  ppc_x = 2
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 2
+  ppc_y = 2 }
+output { dir = out_plasma_state_2d
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    const double k0 = 2 * M_PI / 0.8, dv = s.dom.cell_volume() / 4;
+    double wdev = 0, zdev = 0, below = 0;
+    {
+        Species& e = s.species[2];
+        const auto X = e.get(Species::X), Y = e.get(Species::Y), W = e.get(Species::W);
+        for (size_t p = 0; p < W.size(); ++p) {
+            const double ne = ne_point(X[p] / k0 - 3, Y[p] / k0 - 3, true);
+            wdev = std::max(wdev, std::abs(W[p] / (ne * dv) - 1));
+            if (ne < cut) below += 1;
+        }
+        Species& a = s.species[0];
+        const auto AX = a.get(Species::X);
+        const auto Z = a.get_as<int>(a.zslot);
+        for (size_t p = 0; p < AX.size(); ++p) zdev = std::max(zdev, std::abs(Z[p] - std::floor(zal(AX[p] / k0 - 3) + 0.5)));
+    }
+    // the expected electrons: every sampling point of the box with n_e >= cut
+    double want = 0, cutw = 0;
+    for (int i = 0; i < 120; ++i)
+        for (int j = 0; j < 60; ++j)
+            for (int b = 0; b < 2; ++b)
+                for (int a = 0; a < 2; ++a) {
+                    const double x = (i + (a + 0.5) / 2) * 0.05, y = (j + (b + 0.5) / 2) * 0.1;
+                    const double ne = ne_point(x - 3, y - 3, true);
+                    if (ne >= cut) want += ne * dv; else cutw += ne * dv;
+                }
+    const double got = gsum(comm, [&] { double x = 0; for (double w : s.species[2].get(Species::W)) x += w; return x; }());
+    wdev = comm.allreduce_max(wdev); zdev = comm.allreduce_max(zdev); below = gsum(comm, below);
+    check("P2 2D round: electron weight = n_e(point) dV", wdev < 1e-12, fmt("max rel dev %.2e", wdev));
+    check("P2 2D round: ion charge = round(Zbar)", zdev == 0, fmt("max dev %g", zdev));
+    check("P2 2D: min_density removes exactly the points below", below == 0 && std::abs(got / want - 1) < 1e-12,
+          fmt("loaded / expected - 1 = %.2e, removed %.4g", got / want - 1, cutw));
+    double qall = 0, aall = 0;
+    for (Species& sp : s.species) {
+        const auto W = sp.get(Species::W);
+        std::vector<int> Z;
+        if (sp.zslot >= 0) Z = sp.get_as<int>(sp.zslot);
+        for (size_t p = 0; p < W.size(); ++p) { const double q = Z.empty() ? sp.q : Z[p]; qall += q * W[p]; aall += std::abs(q) * W[p]; }
+    }
+    qall = gsum(comm, qall); aall = gsum(comm, aall);
+    check("P2 2D: neutral", std::abs(qall) / aall < 1e-13, fmt("%.2e", std::abs(qall) / aall));
+}
+
+// P6: hybrid markers from the file (hybrid.plasma_state, switch_density; decision 132): every sampling point goes either to
+// the particles (n_e < switch) or to a marker (n_e >= switch), never both; the marker carries n_i dV, Zbar, T_e, T_i and v of
+// the analytic state at its point; particles + markers hold the electrons of all points; wp^2 of the medium sums to them.
+void p6(Comm& comm) {
+    write_state("ps_hy.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    const double sw = 2.0;
+    Config c = deck(R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 120
+  ny = 60
+  dx = 0.05 um
+  dy = 0.1 um
+  boundary_x = open
+  t_end = 0.1 fs }
+numerics { solver = irip
+  shape = 2 }
+plasma_state { file = ps_hy.h5
+  x_origin = 3 um
+  y_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 2
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 2
+  ppc_y = 2 }
+hybrid { plasma_state = Al
+  element = Al
+  switch_density = 2
+  ppc_x = 2
+  ppc_y = 2 }
+output { dir = out_plasma_state_hy
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    const double k0 = 2 * M_PI / 0.8, dv = s.dom.cell_volume() / 4, mc2 = 510998.95;
+    auto ne_of = [&](double zf, double xf) { return (zf < -2 || zf > 2 || xf < -2 || xf > 2) ? 0.0 : nal(zf, xf) * zal(zf); };
+    double pic = 0, above = 0;
+    {
+        Species& e = s.species[1];
+        const auto X = e.get(Species::X), Y = e.get(Species::Y), W = e.get(Species::W);
+        for (size_t p = 0; p < W.size(); ++p) {
+            pic += W[p];
+            if (ne_of(X[p] / k0 - 3, Y[p] / k0 - 3) >= sw) above += 1;
+        }
+    }
+    Hybrid& H = *s.hybrid;
+    const auto X = H.mk.get(Species::X), Y = H.mk.get(Species::Y), W = H.mk.get(Species::W), VX = H.mk.get(Species::UX),
+               VY = H.mk.get(Species::UY), MTE = H.mk.get(H.ste), MTI = H.mk.get(H.sti), ZB = H.mk.get(H.szb);
+    double hyb = 0, below = 0, dev = 0;
+    for (size_t p = 0; p < W.size(); ++p) {
+        const double zf = X[p] / k0 - 3, xf = Y[p] / k0 - 3;
+        hyb += ZB[p] * W[p];
+        if (ne_of(zf, xf) < sw) below += 1;
+        const double d[6] = {W[p] / (nal(zf, xf) * dv) - 1, ZB[p] - zal(zf), MTE[p] * mc2 / TE - 1, MTI[p] * mc2 / TI - 1,
+                             VX[p] / VZ - 1, VY[p] - VR * xf};
+        for (double x : d) dev = std::max(dev, std::abs(x));
+    }
+    double want = 0;                                   // the electrons of every sampling point of the box
+    for (int i = 0; i < 120; ++i)
+        for (int j = 0; j < 60; ++j)
+            for (int b = 0; b < 2; ++b)
+                for (int a = 0; a < 2; ++a) want += ne_of((i + (a + 0.5) / 2) * 0.05 - 3, (j + (b + 0.5) / 2) * 0.1 - 3) * dv;
+    double wsum = 0;                                   // sum wp^2 dV over the owned Jx nodes
+    {
+        const std::vector<double> w2 = s.medium->wp2[0].host();
+        for (int j = 0; j < s.dom.n[1]; ++j)
+            for (int i = 0; i < s.dom.n[0]; ++i) wsum += w2[s.medium->wp2[0].idx(i, j, 0)] * s.dom.cell_volume();
+    }
+    pic = gsum(comm, pic); hyb = gsum(comm, hyb); above = gsum(comm, above); below = gsum(comm, below); wsum = gsum(comm, wsum);
+    dev = comm.allreduce_max(dev);
+    const double nm = gsum(comm, double(W.size()));
+    check("P6 hybrid: no particle above the switch, no marker below", above == 0 && below == 0 && nm > 0 && pic > 0,
+          fmt("markers %.0f, particles or markers on the wrong side %g", nm, above + below));
+    check("P6 hybrid: marker n_i dV, Zbar, T_e, T_i, v = the file at its point", dev < 1e-9, fmt("max dev %.2e", dev));
+    check("P6 hybrid: particles + markers = the electrons of all points", std::abs((pic + hyb) / want - 1) < 1e-12,
+          fmt("(pic + markers) / expected - 1 = %.2e (markers %.3f of it)", (pic + hyb) / want - 1, hyb / want));
+    check("P6 hybrid: sum wp^2 dV = sum Z w of the markers", std::abs(wsum / hyb - 1) < 1e-12, fmt("%.2e", wsum / hyb - 1));
+}
+
+// P7: markers back to particles (hybrid.return_density, decision 132), the file of P6 (switch 2 n_c). (a) A threshold above
+// every marker: all markers become particles; the new electrons hold the electrons of the marker points of the analytic
+// state, the new ions their ions, sum Z w of the ions = the electrons (mix of Zbar), the pairs sit at one point, the momentum
+// is the markers' (m u = m v), the pairs' spread gives T_e and T_i of the file, the energy is the markers' up to conv_error.
+// (b) A threshold between: exactly the markers with Z n < threshold go.
+void p7(Comm& comm) {
+    write_state("ps_hy.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    auto make = [&](double ret) {
+        return deck(std::string(R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 120
+  ny = 60
+  dx = 0.05 um
+  dy = 0.1 um
+  boundary_x = open
+  t_end = 0.1 fs }
+numerics { solver = irip
+  shape = 2 }
+plasma_state { file = ps_hy.h5
+  x_origin = 3 um
+  y_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 2
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 2
+  ppc_y = 2 }
+hybrid { plasma_state = Al
+  element = Al
+  switch_density = 2
+  return_density = )") + fmt("%g", ret) + R"(
+  ppc_x = 2
+  ppc_y = 2 }
+output { dir = out_plasma_state_ret
+  every = 0 }
+)");
+    };
+    const double mc2 = 510998.95;
+    auto ne_of = [&](double zf, double xf) { return (zf < -2 || zf > 2 || xf < -2 || xf > 2) ? 0.0 : nal(zf, xf) * zal(zf); };
+    {
+        Config c = make(1000);
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        Species &ion = s.species[0], &el = s.species[1];
+        const size_t i0 = ion.size(), e0 = el.size();
+        const double dv = s.dom.cell_volume() / 4;
+        double mp[3] = {0, 0, 0}, me = 0, mw = 0, mz = 0;   // the markers: momentum, kinetic + thermal energy, ions, electrons
+        {
+            const auto W = H.mk.get(Species::W), VX = H.mk.get(Species::UX), VY = H.mk.get(Species::UY), VZ_ = H.mk.get(Species::UZ),
+                       MTE = H.mk.get(H.ste), MTI = H.mk.get(H.sti), ZB = H.mk.get(H.szb);
+            for (size_t p = 0; p < W.size(); ++p) {
+                const double m = W[p] * (H.cfg.M + ZB[p]);
+                mp[0] += m * VX[p]; mp[1] += m * VY[p]; mp[2] += m * VZ_[p];
+                me += 0.5 * m * (VX[p] * VX[p] + VY[p] * VY[p] + VZ_[p] * VZ_[p]) + 1.5 * W[p] * (ZB[p] * MTE[p] + MTI[p]);
+                mw += W[p]; mz += ZB[p] * W[p];
+            }
+        }
+        const std::vector<double> ns = H.densities(s.dom, s.comm);
+        H.to_particles(s.dom, s.comm, el, ion, ns, H.cfg.return_density, 0);
+        double pp[3] = {0, 0, 0}, pe = 0, ew = 0, iw = 0, iq = 0, te[2] = {0, 0}, ti[2] = {0, 0}, qmax = 0, apart = 0;
+        {
+            const auto X = el.get(Species::X), Y = el.get(Species::Y), UX = el.get(Species::UX), UY = el.get(Species::UY),
+                       UZ = el.get(Species::UZ), W = el.get(Species::W);
+            for (size_t p = e0; p < W.size(); ++p) {
+                const double u[3] = {UX[p], UY[p], UZ[p]}, g = std::sqrt(1 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                for (int k = 0; k < 3; ++k) pp[k] += W[p] * el.m * u[k];
+                pe += W[p] * el.m * (g - 1); ew += W[p];
+            }
+            for (size_t p = e0; p + 1 < W.size(); p += 2) {   // pairs: T = m |u1 - u2|^2 / 12 (non-relativistic)
+                const double d2 = (UX[p] - UX[p + 1]) * (UX[p] - UX[p + 1]) + (UY[p] - UY[p + 1]) * (UY[p] - UY[p + 1]) +
+                                  (UZ[p] - UZ[p + 1]) * (UZ[p] - UZ[p + 1]);
+                te[0] += 2 * W[p] * el.m * d2 / 12; te[1] += 2 * W[p];
+                if (X[p] != X[p + 1] || Y[p] != Y[p + 1]) apart += 1;
+            }
+        }
+        {
+            const auto UX = ion.get(Species::UX), UY = ion.get(Species::UY), UZ = ion.get(Species::UZ), W = ion.get(Species::W);
+            const auto Z = ion.get_as<int>(ion.zslot);
+            for (size_t p = i0; p < W.size(); ++p) {
+                const double u[3] = {UX[p], UY[p], UZ[p]}, g = std::sqrt(1 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                for (int k = 0; k < 3; ++k) pp[k] += W[p] * ion.m * u[k];
+                pe += W[p] * ion.m * (g - 1); iw += W[p]; iq += Z[p] * W[p];
+                qmax = std::max(qmax, double(Z[p]));
+            }
+            for (size_t p = i0; p + 1 < W.size(); p += 2) {
+                const double d2 = (UX[p] - UX[p + 1]) * (UX[p] - UX[p + 1]) + (UY[p] - UY[p + 1]) * (UY[p] - UY[p + 1]) +
+                                  (UZ[p] - UZ[p + 1]) * (UZ[p] - UZ[p + 1]);
+                ti[0] += 2 * W[p] * ion.m * d2 / 12; ti[1] += 2 * W[p];
+            }
+        }
+        double want = 0;                               // the electrons of the marker points of the analytic state
+        for (int i = 0; i < 120; ++i)
+            for (int j = 0; j < 60; ++j)
+                for (int b = 0; b < 2; ++b)
+                    for (int a = 0; a < 2; ++a) {
+                        const double ne = ne_of((i + (a + 0.5) / 2) * 0.05 - 3, (j + (b + 0.5) / 2) * 0.1 - 3);
+                        if (ne >= 2.0) want += ne * dv;
+                    }
+        double v[19] = {double(H.mk.size()), mp[0], mp[1], mp[2], me, mw, mz, pp[0], pp[1], pp[2], pe, ew, iw, iq,
+                        te[0], te[1], ti[0], ti[1], apart};
+        comm.allreduce_sum(v, 19);
+        const double dp = std::sqrt((v[7] - v[1]) * (v[7] - v[1]) + (v[8] - v[2]) * (v[8] - v[2]) + (v[9] - v[3]) * (v[9] - v[3])) /
+                          std::sqrt(v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+        check("P7 return: no marker left; the new electrons = the electrons of the marker points of the file", v[0] == 0 &&
+              std::abs(v[11] / want - 1) < 1e-12 && std::abs(v[11] / v[6] - 1) < 1e-13,
+              fmt("markers left %g, electrons / file - 1 = %.2e", v[0], v[11] / want - 1) + fmt(", / markers' Z w - 1 = %.2e", v[11] / v[6] - 1));
+        check("P7 return: ions = the markers' ions, sum Z w of the ions = the electrons, Z <= 13, pairs at one point",
+              std::abs(v[12] / v[5] - 1) < 1e-13 && std::abs(v[13] / v[11] - 1) < 1e-13 && comm.allreduce_max(qmax) <= 13 && v[18] == 0,
+              fmt("ions %.2e, charge %.2e", v[12] / v[5] - 1, v[13] / v[11] - 1) + fmt(", pairs apart %g", v[18]));
+        check("P7 return: momentum of the particles = the markers'", dp < 1e-12, fmt("%.2e", dp));
+        const double T_e = v[14] / v[15] * mc2, T_i = v[16] / v[17] * mc2;
+        check("P7 return: T_e, T_i of the pairs = the file's 100 eV, 20 eV (non-relativistic estimate)",
+              std::abs(T_e / TE - 1) < 1e-3 && std::abs(T_i / TI - 1) < 1e-3, fmt("T_e %.4f eV, T_i %.4f eV", T_e, T_i));
+        check("P7 return: energy of the particles = the markers' + conv_error, conv_error small",
+              std::abs((v[10] - v[4] - H.conv_error) / v[4]) < 1e-10 && std::abs(H.conv_error / v[4]) < 1e-3 &&
+              std::abs(H.conv_energy / v[4] - 1) < 1e-12,
+              fmt("(E_p - E_m - err) / E_m %.2e, err / E_m %.2e", (v[10] - v[4] - H.conv_error) / v[4], H.conv_error / v[4]));
+    }
+    {
+        Config c = make(3);
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        const std::vector<double> ns = H.densities(s.dom, s.comm);
+        const auto ZB = H.mk.get(H.szb);
+        double below = 0;
+        for (size_t p = 0; p < ns.size(); ++p) below += ZB[p] * ns[p] < 3 ? 1 : 0;
+        const double n0 = gsum(comm, double(ns.size()));
+        H.to_particles(s.dom, s.comm, s.species[1], s.species[0], ns, 3.0, 0);
+        below = gsum(comm, below);
+        const double left = gsum(comm, double(H.mk.size()));
+        check("P7 return 3 n_c: exactly the markers with Z n < 3 n_c became particles", below > 0 && left > 0 &&
+              H.conv_count == below && left == n0 - below, fmt("%.0f of %.0f markers converted", H.conv_count, n0));
+    }
+}
+
+// P3: Cart3D, mix (small box)
+void p3(Comm& comm) {
+    write_state("ps_3d.h5", {{"z", -1, 0.1, 21}, {"x", -1, 0.2, 11}, {"y", -1, 0.2, 11}}, false);
+    Config c = deck(R"(
+grid { lambda0 = 0.8 um
+  nx = 64
+  ny = 12
+  nz = 12
+  dx = 0.05 um
+  dy = 0.2 um
+  dz = 0.2 um
+  boundary_x = open
+  t_end = 0.1 fs }
+plasma_state { file = ps_3d.h5
+  x_origin = 1.6 um
+  y_origin = 1.2 um
+  z_origin = 1.2 um }
+species Al { element = Al
+  plasma_state = Al }
+species C { element = C
+  plasma_state = C }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons }
+output { dir = out_plasma_state_3d
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    const double k0 = 2 * M_PI / 0.8, dv = s.dom.cell_volume();
+    double wdev = 0, qall = 0, aall = 0;
+    Species& e = s.species[2];
+    const auto X = e.get(Species::X), Y = e.get(Species::Y), Z = e.get(Species::Z), W = e.get(Species::W);
+    for (size_t p = 0; p < W.size(); ++p) {
+        const double z = X[p] / k0 - 1.6, x = Y[p] / k0 - 1.2, y = Z[p] / k0 - 1.2;
+        const double ne = nal(z, x, y) * zal(z) + N_C * Z_C;
+        wdev = std::max(wdev, std::abs(W[p] / (ne * dv) - 1));
+    }
+    for (Species& sp : s.species) {
+        const auto Ws = sp.get(Species::W);
+        std::vector<int> Zs;
+        if (sp.zslot >= 0) Zs = sp.get_as<int>(sp.zslot);
+        for (size_t p = 0; p < Ws.size(); ++p) { const double q = Zs.empty() ? sp.q : Zs[p]; qall += q * Ws[p]; aall += std::abs(q) * Ws[p]; }
+    }
+    wdev = comm.allreduce_max(wdev); qall = gsum(comm, qall); aall = gsum(comm, aall);
+    const double nmac = gsum(comm, double(W.size()));
+    check("P3 3D mix: electron weight = sum Zbar n_i dV", wdev < 1e-12 && nmac == 4000,
+          fmt("max rel dev %.2e, electrons %g", wdev, nmac));
+    check("P3 3D: neutral", std::abs(qall) / aall < 1e-13, fmt("%.2e", std::abs(qall) / aall));
+}
+
+// P4: deck errors
+void p4() {
+    const std::string head = "grid { geometry = rz\n lambda0 = 0.8 um\n nz = 8\n nr = 4\n dz = 0.1 um\n dr = 0.1 um\n t_end = 0.1 fs }\n"
+                             "plasma_state { file = ps_rz.h5 }\n";
+    const std::string el = "species electrons { charge = -1\n mass = 1\n plasma_state = electrons }\n";
+    auto refused = [&](const std::string& text, const char* what) {
+        bool thrown = false;
+        std::string msg;
+        try { deck(head + text); } catch (const std::exception& ex) { thrown = true; msg = ex.what(); }
+        check(std::string("P4 refused: ") + what, thrown && msg.find("missing key") == std::string::npos, msg);
+    };
+    refused("species Al { plasma_state = Al\n mass = 49000 }\n" + el, "ion without element");
+    refused("species Al { element = Al\n plasma_state = Al\n density = 1 }\n" + el, "density with plasma_state");
+    refused("species Al { element = Al\n plasma_state = Al\n ppc_z = 2 }\n" + el, "different ppc");
+    refused("species Al { element = Al\n plasma_state = Al }\n", "no electron species");
+    refused("species Al { element = C\n plasma_state = Al }\n" + el, "element differs from the file");
+    refused("species Al { element = Al\n plasma_state = Fe }\n" + el, "species not in the file");
+}
+
+// P5: laser.envelope = plasma_state (the hydro pulse continued from the cut). References: the textbook a0 of a linearly
+// polarized laser, a0 = 0.85493 lambda[um] sqrt(I / 1e18 W/cm^2); the history of the file; the built-in Gaussian laser of
+// the same FWHM, delayed so that its peak reaches the focus at the time of the file (laser.hpp, tested against paraxial
+// theory in test_laser).
+void p5() {
+    const std::string g = "grid { geometry = rz\n modes = 2\n lambda0 = 0.8 um\n nz = 8\n nr = 4\n dz = 0.02 um\n dr = 0.1 um\n"
+                          " boundary_z = open\n t_end = 0.1 fs }\n";       // dz: rip_cc stability with modes = 2 in the dense file
+    const std::string sp = "species Al { element = Al\n plasma_state = Al }\n"
+                           "species electrons { charge = -1\n mass = 1\n plasma_state = electrons }\n";
+    const std::string ps = "plasma_state { file = ps_rz.h5\n z_origin = 3 um }\n";
+    Config c = deck(g + ps + sp + "laser { envelope = plasma_state }\n");
+    const LaserConfig& L = c.laser;
+    const double k0 = 2 * M_PI / LAM, om = k0 * C_SI;          // code units: lengths k0 x, times omega0 t
+    const double a0r = 0.85493 * 0.8 * std::sqrt(H_IPK * 1e-4 / 1e18);
+    check("P5 laser: a0 from the peak intensity", std::abs(L.a0 / a0r - 1) < 1e-4, fmt("%.6f vs %.6f", L.a0, a0r));
+    check("P5 laser: waist, focus = file focus + z_origin, round",
+          std::abs(L.w0 / (3e-6 * k0) - 1) < 1e-12 && L.w0z == L.w0 && std::abs(L.xf / (4.5e-6 * k0) - 1) < 1e-12 &&
+              L.tc == -L.xf && L.nenv == 1501, fmt("w0 %.6g xf %.6g", L.w0, L.xf));
+    double ee = 0, ef = 0;
+    LaserConfig G = L;                                         // the built-in Gaussian of the same pulse
+    G.nenv = 0;
+    G.tau = H_FW * om;
+    G.tc = H_TP * om - L.xf;
+    G.phase = std::fmod(H_TP * om, 2 * M_PI);                 // the table's carrier counts from the cut, the Gaussian's from its peak
+    unsigned long long s = 12345;
+    auto rnd = [&]() { s = s * 6364136223846793005ULL + 1442695040888963407ULL; return double(s >> 11) * (1.0 / 9007199254740992.0); };
+    for (int k = 0; k < 20000; ++k) {
+        const double t = rnd() * 300e-15;
+        const double ref = std::sqrt(1e-12 + std::exp(-4 * std::log(2.0) * std::pow((t - H_TP) / H_FW, 2)));
+        ee = std::max(ee, std::abs(L.envelope(t * om) - ref) / std::max(ref, 1e-3));   // relative above 1e-3 of the peak
+        const double x = k % 7 == 0 ? L.xf : rnd() * 10e-6 * k0, y = (rnd() - 0.5) * 12e-6 * k0, z = (rnd() - 0.5) * 12e-6 * k0;
+        const double tt = t * om + x;                          // near the pulse at the plane x
+        ef = std::max(ef, std::abs(L.field_at(tt, x, y, z) - G.field_at(tt, x, y, z)) / L.a0);
+    }
+    check("P5 laser: envelope = sqrt(I / I_peak) of the file (log-linear, 0.2 fs points; relative above 1e-3)", ee < 1e-4, fmt("%.1e", ee));
+    check("P5 laser: field = built-in Gaussian laser of the same pulse (focus, paraxial planes)", ef < 1e-4, fmt("%.1e of a0", ef));
+    // refused
+    write_state("ps_nh.h5", {{"z", -2, 0.1, 41}, {"r", 0, 0.1, 21}}, true, false);
+    auto refused = [&](const std::string& text, const char* what) {
+        bool thrown = false;
+        std::string msg;
+        try { deck(text); } catch (const std::exception& ex) { thrown = true; msg = ex.what(); }
+        check(std::string("P5 refused: ") + what, thrown && msg.find("missing key") == std::string::npos, msg);
+    };
+    refused(g + ps + sp + "laser { envelope = plasma_state\n duration = 10 fs }\n", "duration with envelope = plasma_state");
+    refused(g + "plasma_state { file = ps_nh.h5 }\n" + sp + "laser { envelope = plasma_state }\n", "file without laserHistory");
+    std::string g1 = g;
+    g1.replace(g1.find("0.8 um"), 6, "1.0 um");
+    refused(g1 + ps + sp + "laser { envelope = plasma_state }\n", "wavelength of the run differs from the file");
+    refused(g + ps + sp + "laser { envelope = plasma_state\n tfsf_x = 0.3 um }\n", "TFSF plane");
+    refused(g + ps + sp + "laser { envelope = table\n a0 = 1\n duration = 10 fs\n waist = 1 um }\n", "unknown envelope");
+    refused(g + sp + "laser { envelope = plasma_state }\n", "no plasma_state block");
+}
+
+}  // namespace
+
+void test_plasma_state(Comm& comm) {
+    int z[2];
+    double f[2];
+    const int n = plasma_state_charges(3.25, 13, false, z, f);
+    check("P0 mix 3.25: 3 (0.75) and 4 (0.25)", n == 2 && z[0] == 3 && z[1] == 4 && std::abs(f[0] - 0.75) < 1e-15 && std::abs(f[1] - 0.25) < 1e-15, "");
+    const int m = plasma_state_charges(14.2, 13, false, z, f);
+    check("P0 mix clamps to Z_nuc", m == 1 && z[0] == 13 && f[0] == 1, "");
+    const int r = plasma_state_charges(3.5, 13, true, z, f);
+    check("P0 round 3.5 -> 4", r == 1 && z[0] == 4, "");
+    p1(comm);
+    p2(comm);
+    p3(comm);
+    p6(comm);
+    p7(comm);
+    if (comm.size == 1) { p4(); p5(); }
+}
+#else
+void test_plasma_state(Comm&) { std::printf("  (test_plasma_state skipped: no HDF5)\n"); }
+#endif

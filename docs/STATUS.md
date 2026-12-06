@@ -3,6 +3,32 @@
 Updated: 2026-11-14 (Phase 3: binary collisions and impact ionization, decision 94; RZ metal depending on phi, block metal, and the axis cut numerics.rz_axis_cut, decision 103; structure runs in Cart3D: embedded metal, quadrupoles, openPMD beams, wake diagnostics, decision 102; Phase 1 exit benchmark: emittance of the Fig. 4 beam, `bench/emittance/`, decision 98; exact discrete steady-state self-field init for RIP-CC, the default, decision 99; LASY laser files in RZ, 2D and the boosted frame, decision 97; Breit-Wheeler pairs, decision 96; beam self-field clamped per mode, decision 95; Phase 4 started: spin-resolved QED, decision 93; current filter binomial by default and exact window entry, decision 91; field ionization in the boosted frame, decision 90; boosted-frame antenna, decision 89; boosted frame, decision 87; code renamed VLPL, formerly RIP-PIC, decision 88; Phase 3 started: field ionization, decision 86; O7 linear media and model = bound, decisions 84, 85; RZ embedded metal, decision 83). Phase 1 (production core) of `docs/ROADMAP.md`; Phase 0 done except multi-GPU.
 
 ## Works (tested)
+- Laser from the cut (branch plasma-state-laser, 2026-12-04, decision 131; docs/specs/plasma_state.md "Laser from the cut"):
+  `laser { envelope = plasma_state }` takes the history I(t) after the cut, a0, waist and focus from the plasma state file
+  (group `laserHistory`); RZ, 2D, Cart3D, MPI (CUDA build compiles, not run on a GPU). Tests P5 (envelope 3.5e-5, field 3.2e-5 of a0 against the
+  Gaussian of the file) and tests/plasma_state.sh (W_field vs the built-in Gaussian laser 4.6e-5 of the peak, RZ and 2D;
+  1 = 2 = 4 ranks). The implicit mover now carries per-particle charge states (Gauss law drifted before). Bridge: the hydro
+  code runs on to shortly before the main pulse, PIC starts there.
+- Plasma state from a file (branch plasma-state-file, 2026-12-03, decision 130; docs/specs/plasma_state.md): the hydro ->
+  PIC hand-over (openPMD meshes <sp>_density, <sp>_charge_state, T_e, T_i, velocity); block `plasma_state`, species key
+  `plasma_state` (deck keys accepted 2026-12-04). Ions with the charge states `mix` (default, accepted 2026-12-03) or `round`,
+  electrons sum Z n_i at the same points, Maxwellian around the common flow, neutral cut `min_density`, block-wise
+  reading. RZ, 2D, Cart3D, MPI. Tests P0-P4 (test_plasma_state) and tests/plasma_state.sh with
+  tools/plasma_state_check.py (reference: the file): areal ion densities 1e-6, electrons 5e-4, n_c position < 1 cell,
+  scale length 1e-6, Zbar per cell 6e-14, neutrality 1e-16; 1 = 2 = 3 = 4 ranks (diag.txt to all digits).
+- Analytic lasers (branch analytic-lasers, 2026-11-30, decision 129; docs/specs/analytic_laser.md): blocks `analytic_laser`
+  (paraxial pulses in any direction, at the particles only; sub-cycled push and sub-stepped ADK near a pulse; t_birth and
+  spot of the born electrons) and `bunching` (|<exp(i k zeta)>| per wavelength, total and per spot). Cart3D and RZ, MPI.
+  Tests A1-A5 (test_analytic): field = the grid laser's formula to 1.7e-10, RZ grid laser vs analytic 1.2e-2 of the peak,
+  hydrogen yield 0.3325 / 0.3445 / 0.3476 (grid laser / analytic / analytic 8 x coarser), drift of born electrons 2.0e-3 ->
+  1.35e-4 a0 (32 -> 128 sub-steps).
+- Colliding beams (branch beam-beam, 2026-11-27; docs/specs/luminosity.md, decisions 126, 127; bench/beam_beam/): luminosity
+  (L, L(>0.99 E0), L(>0.8 E0), spectrum; tests L1, L2), slice-neutral box and reach_perp (L3-L5), field split by direction
+  (`numerics.beam_split`, L6), the binomial x filter against the near-Nyquist wake of iRIP (L7), open transverse boundaries
+  for the field each beam feels (`numerics.free_space`, tests free_space F1-F3: lattice Green function = 1 / (2 pi r) to
+  2.6e-4; flat slice 40:1 = Bassetti-Erskine to 1e-4 in +-30 and +-60 sigma_z boxes, the periodic field alone 94 % off;
+  probes crossing a flat beam in a run: kick = continuum to 1.3 %, box-independent to 2e-9). The 10 TeV comparison with
+  GUINEA-PIG (He et al., arXiv:2511.20912) is in progress.
 - RZ iRIP radial transform on the GPU (2026-11-27, branch irip-rz-gemm): a tiled kernel (64 x 64 outputs per block, j in
   tiles of 16, src/rz_irip.cpp radial_transform) replaces the per-column loop in solve() and in the O5 closure; every output
   keeps its j order, so results are bit-identical (diag.txt of 90 steps, nz x nr 600 x 2000 plain and 600 x 400 with
@@ -577,7 +603,8 @@ sort, `src/tiles.*`) equal to round-off, bit-identical with `numerics.sort_every
   polarization changes without a decay (dichroism); threshold 2 m c^2; the pair shares the photon energy exactly, the field takes
   the momentum m c (1/2eps_+ + 1/2eps_-); own tables of T0, T3 in ln chi; sub-steps. The decayed photons are removed, the pairs
   appended (count, scan, fill; ids from the photon's stream: rank- and order-independent). Pair species are split species: they
-  radiate and precess when listed in qed.species (cascades). Cart3D, 2D, RZ, MPI; CUDA compile check. src/qed.*,
+  radiate and precess (cascades); since decision 128 (2026-11-29) they are added to qed.species unless qed.pair_radiation = false
+  (warned). Start-of-run warnings for QED physics a deck leaves out; reach_perp removal counts per species at the end (P9, P9b, L4b). Cart3D, 2D, RZ, MPI; CUDA compile check. src/qed.*,
   tests/test_pairs.cpp, examples/qed_cascade.deck, examples/qed_cascade_estimate.py.
 - Numbers: README "Tests" (tables, Erber limits, polarization ratio, spectrum, selection, pair spins, cascade energy balance).
   Demo bench/qed_cascade/: 0.317 pairs per beam electron vs 0.322 estimated (first generation, photons polarized as emitted;

@@ -8,7 +8,8 @@
 # hot plasma with a density ramp entering at the right edge, docs/specs/moving_window.md; also with the current filter,
 # decision 107). Fourth case:
 # a relativistic beam started with its self-field (the global solve, docs/specs/beam_self_field.md), with
-# its beam diagnostics (docs/specs/beam_diagnostics.md). Fifth: the moving window with CPML layers
+# its beam diagnostics (docs/specs/beam_diagnostics.md); two such beams colliding with beam_split, slice_neutral,
+# free_space and the luminosity (docs/specs/luminosity.md). Fifth: the moving window with CPML layers
 # (the CPML memory at the left face moves with the window); with HDF5 also the restart from a
 # checkpoint of 8 ranks on 8 ranks (exactly the uninterrupted run) and on 1 and 3 ranks
 # (docs/specs/openpmd.md). Last: RZ with azimuthal modes (RIP-CC and iRIP, ranks along z; plasma with
@@ -25,6 +26,7 @@
 # Binary collisions: examples/collisions_2d.deck and rz_collisions.deck (docs/specs/collisions.md), collisions.txt too.
 # Breit-Wheeler pairs: examples/qed_cascade.deck in a small box (decision 96), qed.txt too; the same with iRIP at 4 x the step,
 # and in the boosted frame with lab snapshots, also across restarts (decision 117).
+# Analytic lasers: examples/rz_side_injection.deck (docs/specs/analytic_laser.md), ionization.txt and bunching.txt too.
 #   make MPI=1 BUILD=build-mpi && sh tests/mpi.sh build-mpi/vlpl
 # NP: the number of ranks compared with 1 (default 8; "8 ranks" above means NP ranks), e.g. NP=4 on one node with
 # 4 GPUs (bench/jupiter/check.sbatch).
@@ -275,6 +277,72 @@ assert len(a)==len(b) and len(a)>0, "different number of lines"
 worst=max(abs(x-y)/max(abs(x),1e-300) for u,v in zip(a,b) for x,y in zip(u,v))
 print("mpi (beam diagnostics): 1 vs %s ranks, max relative difference %.1e (Q %.6g pC, E %.6g MeV)" % (os.environ["NP"], worst, a[-1][3], a[-1][4]))
 sys.exit(0 if worst<1e-8 else 1)
+PY
+# Colliding beams (docs/specs/luminosity.md, decisions 126, 127): two self-field beams (u_x = +-400) head-on, iRIP with
+# slice_neutral, beam_split by species, the binomial x filter, free_space and the luminosity; NP ranks along x.
+cat > mpi_bb.deck <<'DECK'
+grid {
+  lambda0    = 0.8 um
+  nx         = 128
+  ny         = 32
+  nz         = 32
+  dx         = 0.05 um
+  dy         = 0.2 um
+  dz         = 0.2 um
+  boundary_x = open
+  t_end      = 8 fs
+}
+numerics {
+  solver        = irip
+  slice_neutral = true
+  beam_split    = true
+  filter_passes = 2
+  filter_axes   = x
+  free_space    = true
+  shape         = 2
+}
+species eb {
+  charge  = -1
+  mass    = 1
+  density = 0.05
+  ux      = 400
+  ppc_x   = 2
+  ppc_y   = 2
+  ppc_z   = 2
+  density_function = gauss(x - 1.6 um, 0.3 um) * gauss(sqrt((y - 3.2 um)^2 + (z - 3.2 um)^2), 0.5 um) * (abs(x - 1.6 um) < 1.4 um) * (sqrt((y - 3.2 um)^2 + (z - 3.2 um)^2) < 2 um)
+  self_field = true
+}
+species pb {
+  charge  = 1
+  mass    = 1
+  density = 0.05
+  ux      = -400
+  ppc_x   = 2
+  ppc_y   = 2
+  ppc_z   = 2
+  density_function = gauss(x - 4.8 um, 0.3 um) * gauss(sqrt((y - 3.2 um)^2 + (z - 3.2 um)^2), 0.5 um) * (abs(x - 4.8 um) < 1.4 um) * (sqrt((y - 3.2 um)^2 + (z - 3.2 um)^2) < 2 um)
+  self_field = true
+}
+luminosity {
+  species1 = eb
+  species2 = pb
+}
+output {
+  every = 10
+}
+DECK
+for np in 1 $NP; do
+    $MPIRUN -np $np $EXE mpi_bb.deck output.dir=mpi_bb_$np > /dev/null
+done
+compare mpi_bb_1/diag.txt mpi_bb_$NP/diag.txt " (colliding beams: beam_split, slice_neutral, free_space; the Gauss column not checked)" 1e300
+python3 - mpi_bb_1/lumi_lumi.txt mpi_bb_$NP/lumi_lumi.txt <<'PY'
+import os, sys
+a=[[float(v) for v in l.split()] for l in open(sys.argv[1]) if not l.startswith('#')]
+b=[[float(v) for v in l.split()] for l in open(sys.argv[2]) if not l.startswith('#')]
+assert len(a)==len(b) and len(a)>0, "different number of lines"
+worst=max(abs(x-y)/max(abs(x),1e-300) for u,v in zip(a,b) for x,y in zip(u,v) if x!=0 or y!=0)
+print("mpi (luminosity of the colliding beams): 1 vs %s ranks, max relative difference %.1e (L %.6g m^-2)" % (os.environ["NP"], worst, a[-1][3]))
+sys.exit(0 if worst<1e-8 and a[-1][3]>0 else 1)
 PY
 for np in 1 $NP; do
     $MPIRUN -np $np $EXE examples/rz_plasma.deck numerics.solver=rip_cc grid.dz=0.02um grid.t_end=20fs output.every=20 \
@@ -1171,3 +1239,12 @@ compare mpi_rzst_1/diag.txt mpi_rzst_$NP/diag.txt " (RZ structure: corrugated pi
 wcompare mpi_rzst_1/wake_off.txt mpi_rzst_$NP/wake_off.txt " (RZ structure: wake probe off the axis)"
 wcompare mpi_rzst_1/wake_axis.txt mpi_rzst_$NP/wake_axis.txt " (RZ structure: wake probe on the axis)"
 wcompare mpi_rzst_1/slices_w.txt mpi_rzst_$NP/slices_w.txt " (RZ structure: slices of the witness through the quadrupoles)"
+# Analytic lasers (docs/specs/analytic_laser.md, decision 129): two spots of crossed UV pulses ionizing helium in RZ (the
+# pulses act on the particles only: sub-stepped ionization, sub-cycled push), ranks along z; diag.txt, ionization.txt and
+# the bunching factors (in total and per spot) of the born electrons.
+for np in 1 $NP; do
+    $MPIRUN -np $np $EXE examples/rz_side_injection.deck output.dir=mpi_rzside_$np > /dev/null
+done
+compare mpi_rzside_1/diag.txt mpi_rzside_$NP/diag.txt " (analytic lasers: crossed UV spots in helium, RZ, $NP ranks along z)"
+icompare mpi_rzside_1/ionization.txt mpi_rzside_$NP/ionization.txt " (analytic lasers: ionization.txt)"
+wcompare mpi_rzside_1/bunching.txt mpi_rzside_$NP/bunching.txt " (analytic lasers: bunching.txt, total and per spot)"

@@ -313,6 +313,8 @@ void rz_field_at(Species& sp, FieldsRZ& f, double* E, int order, double* B = nul
 // gather and push only (spin / QED: the move follows with Pusher::None, decision 15); EB: E, B, u^{n-1/2} per particle
 void rz_push_store(Species& sp, FieldsRZ& f, Pusher pusher, int order, double* EB);
 void rz_jumps(FieldsRZ& f,const double* J0, const double* J1, const double* QW, long n, int order);
+// Gauss-Legendre points and weights of order n on [0, 1] (weights sum 1): the radial positions of the loaders (rz_sim.cpp)
+void gauss_legendre(int n, std::vector<double>& x, std::vector<double>& w);
 
 // Domain of the RZ fields for Nz x Nr cells and M modes (decomposed along z);
 // ranks_z: ranks along z (0: all ranks).

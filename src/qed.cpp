@@ -123,7 +123,17 @@ QedConfig qed_from_deck(const Deck& d, double) {
     q.pair_e = d.str(b, "pair_electrons", "");
     q.pair_p = d.str(b, "pair_positrons", "");
     q.pair_selection = d.flag(b, "pair_selection", true);
+    q.photon_pol = d.flag(b, "photon_polarization", true);
     if (q.pair_e.empty() != q.pair_p.empty()) throw std::runtime_error("qed: pair_electrons and pair_positrons together");
+    // decision 128: created pairs keep their QED physics unless the deck says otherwise (pair_radiation = false, warned)
+    q.pair_radiation = d.flag(b, "pair_radiation", true);
+    if (q.pairs())
+        for (const std::string& n : {q.pair_e, q.pair_p}) {
+            const bool listed = std::find(q.species.begin(), q.species.end(), n) != q.species.end();
+            if (!q.pair_radiation && listed)
+                throw std::runtime_error("qed.pair_radiation = false, but qed.species lists the pair species " + n);
+            if (q.pair_radiation && !listed) { q.species.push_back(n); q.pair_added.push_back(n); }
+        }
     if (!(q.substep_prob > 0 && q.substep_prob <= 1)) throw std::runtime_error("qed.substep_prob: in (0, 1]");
     if (q.bins < 1 || !(q.u_min > 0 && q.u_min < 1) || !(q.e_min_mev > 0 && q.e_max_mev > q.e_min_mev))
         throw std::runtime_error("qed: spectrum_bins >= 1, 0 < spectrum_u_min < 1, 0 < spectrum_e_min < spectrum_e_max");
@@ -206,9 +216,58 @@ void qed_summary(FILE* f, const Config& c) {
         std::fprintf(f, "  qed: Breit-Wheeler pairs from %s (LCFA, resolved in the photon polarization and the pair spins, above 2 m c^2) "
                         "into %s (e-) and %s (e+), photon selection %s\n",
                      q.photons.c_str(), q.pair_e.c_str(), q.pair_p.c_str(), q.pair_selection ? "on" : "off");
+    if (q.pairs()) {
+        std::string add;
+        for (const std::string& n : q.pair_added) add += " " + n;
+        std::fprintf(f, "  qed: the pairs radiate: %s\n", !q.pair_radiation ? "NO (qed.pair_radiation = false)"
+                                                         : add.empty() ? "yes (listed in qed.species)"
+                                                                       : ("yes (decision 128: added to qed.species:" + add + ")").c_str());
+    }
     if (c.boost.on)
         std::fprintf(f, "  qed in the boosted frame (decision 117): rates covariant (chi invariant); photon_min_energy, the "
                         "energies of qed.txt and the spectra in the lab; the deck spin a lab rest-frame spin; qed.txt rows at boosted times\n");
+}
+
+// Decision 128: deck settings that leave QED physics out without an error. Each entry: the species it concerns (-1: none)
+// and the message; qed_warnings prints them at the start with the number of macro-particles of that species.
+std::vector<std::pair<int, std::string>> qed_deck_warnings(const Config& c) {
+    std::vector<std::pair<int, std::string>> w;
+    const QedConfig& q = c.qed;
+    if (!q.on || q.model == QedConfig::None) return w;
+    auto listed = [&](const std::string& n) { return std::find(q.species.begin(), q.species.end(), n) != q.species.end(); };
+    if (q.pairs() && !q.pair_radiation)
+        w.push_back({-1, "qed.pair_radiation = false: pairs are created into " + q.pair_e + " and " + q.pair_p +
+                             ", but they do not radiate (no photons from the pairs, no cascade)"});
+    for (size_t i = 0; i < c.species.size(); ++i) {
+        const SpeciesConfig& s = c.species[i];
+        const bool pair = q.pairs() && (s.name == q.pair_e || s.name == q.pair_p);
+        if (s.photon && s.name != q.photons)
+            w.push_back({int(i), "species " + s.name + " (kind = photon) is not qed.photons: its photons never decay into pairs"});
+        else if (!s.photon && !s.ion.on && s.mobile && std::abs(std::abs(s.q) - 1) < 1e-12 && std::abs(s.m - 1) < 1e-12 &&
+                 !listed(s.name) && !pair)
+            w.push_back({int(i), "species " + s.name + " (" + (s.q < 0 ? "electrons" : "positrons") +
+                                     ") does not radiate: not in qed.species"});
+    }
+    if (!q.photons.empty() && !q.pairs() && q.model == QedConfig::MonteCarlo)
+        w.push_back({-1, "the photons in " + q.photons + " never decay: no qed.pair_electrons / pair_positrons (Breit-Wheeler off)"});
+    if (q.pairs() && q.photon_min > 2.0) {
+        char t[200];
+        std::snprintf(t, sizeof t, "qed.photon_min_energy = %g MeV is above 2 m c^2 = 1.022 MeV: photons that could decay are "
+                                   "not stored and make no pairs", q.photon_min * 0.51099895000);
+        w.push_back({-1, t});
+    }
+    return w;
+}
+
+void qed_warnings(Simulation& s, FILE* f) {
+    const std::vector<std::pair<int, std::string>> w = qed_deck_warnings(s.cfg);
+    std::vector<double> n(w.size(), 0.0);
+    for (size_t k = 0; k < w.size(); ++k) if (w[k].first >= 0) n[k] = double(s.species[size_t(w[k].first)].size());
+    if (!n.empty()) s.comm.allreduce_sum(n.data(), int(n.size()));   // collective
+    if (s.comm.rank != 0 || !f) return;
+    for (size_t k = 0; k < w.size(); ++k)
+        std::fprintf(f, w[k].first >= 0 ? "warning: qed: %s (%.0f macro-particles at the start)\n" : "warning: qed: %s\n",
+                     w[k].second.c_str(), n[k]);
 }
 
 // ---------------------------------------------------------------- the split push (stage Push)
@@ -219,6 +278,12 @@ void qed_push(Simulation& s, size_t i) {
     Species& sp = s.species[i];
     ensure(e->eb, 9 * sp.size() + 9);
     if (s.cfg.rz) rz_push_store(sp, *s.rz, s.cfg.pusher, s.cfg.order, e->eb.data());
+    else if (s.cfg.beam_split) {                       // decision 126: the gather set of the species
+        Fields *g, *d;
+        bool fixed;
+        s.split_route(i, g, d, fixed);
+        push_store_split(sp, *g, *d, s.dom, s.cfg.pusher, s.cfg.order, e->eb.data(), fixed);
+    }
     else push_store(sp, *s.fields, s.dom, s.cfg.pusher, s.cfg.order, e->eb.data());
 }
 
@@ -279,6 +344,8 @@ void bw_kernel(long n, const BwK K, const BwOut O, const double* EB, const doubl
 // E, B at the photons (x^n; the photons of this step were made at x^n too): the gather of push_store without a push (9 per photon)
 void gather_photons(Simulation& s, Species& ph, double* EB) {
     if (s.cfg.rz) rz_push_store(ph, *s.rz, Pusher::None, s.cfg.order, EB);
+    else if (s.cfg.beam_split)                         // decision 126: photons by direction (not their own beam's field)
+        push_store_split(ph, *s.split_f[0], *s.split_f[1], s.dom, Pusher::None, s.cfg.order, EB, false);
     else push_store(ph, *s.fields, s.dom, Pusher::None, s.cfg.order, EB);
 }
 
@@ -473,6 +540,7 @@ void qed_setup(Simulation& s) {
     K.pmax = c.qed.substep_prob;
     K.model = c.qed.on ? int(c.qed.model) : 0;
     K.pure = c.qed.pure;
+    K.unpol = !c.qed.photon_pol;
     K.flip = c.qed.spin_flip;
     K.ph_min = c.qed.photon_min;
     K.bins = c.qed.bins;
@@ -485,7 +553,7 @@ void qed_setup(Simulation& s) {
         Q->pair_e = find(c, c.qed.pair_e);
         Q->pair_p = find(c, c.qed.pair_p);
         BwK& b = Q->bk;
-        b.T = K.T; b.hw = K.hw; b.c0f = K.c0f; b.dt = K.dt; b.pmax = K.pmax; b.pure = K.pure; b.sel = c.qed.pair_selection;
+        b.T = K.T; b.hw = K.hw; b.c0f = K.c0f; b.dt = K.dt; b.pmax = K.pmax; b.pure = K.pure; b.sel = c.qed.pair_selection && c.qed.photon_pol;
         b.spin_e = c.species[size_t(Q->pair_e)].spin.on; b.spin_p = c.species[size_t(Q->pair_p)].spin.on;
         b.bins = K.bins; b.le0 = K.le0; b.dle = K.dle; b.bg = K.bg; b.bb = K.bb;
         Q->btot.resize(8); Q->bhx.resize(4 * size_t(K.bins)); Q->bhe.resize(2 * size_t(K.bins));

@@ -34,7 +34,7 @@ fail=0
 bad() { echo "  FAILED: $*"; fail=1; }
 # ---- code-specific settings -----------------------------------------------------------------------------------
 # blocks of the input deck: a word of the skill files written as block.key is taken as a deck key
-BLOCKS="grid numerics species laser side window boost lab_diagnostics pml output checkpoint medium collisions qed diagnostic harmonic_focus rings dielectric metal quadrupole wake beam_slices side_flux"
+BLOCKS="grid numerics species laser side window boost lab_diagnostics pml output checkpoint medium collisions qed diagnostic harmonic_focus rings dielectric metal quadrupole wake beam_slices side_flux analytic_laser bunching plasma_state"
 REFERENCE="$SRC/skills/vlpl-simulation/references/deck_reference.md"   # the generated copy (checked in 2.)
 MINSKILLS=2; MINKEYS=60; MINDECKS=10  # fewer found = the extraction is broken
 STEPS=20

@@ -7,6 +7,7 @@
 #include "geometry.hpp"
 #include "pushers.hpp"
 #include "external.hpp"
+#include "analytic_laser.hpp"
 #include "tiles.hpp"
 
 // ---------------------------------------------------------------- pushers (src/pushers.hpp)
@@ -17,12 +18,14 @@ HD void push_momentum(Pusher p, double qmdt, const double E[3], const double B[3
 
 // ---------------------------------------------------------------- particle views passed to the kernels
 // zs: the charge state per particle (field ionization, ionization.hpp: charge q zs[p]), null for a species of one charge
-struct PartViews { double *x, *y, *z, *ux, *uy, *uz, *w; const int* zs; };
+// tb: birth time (analytic lasers: electrons born inside a step get only the kicks after it), null without analytic lasers
+struct PartViews { double *x, *y, *z, *ux, *uy, *uz, *w; const int* zs; const double* tb; };
 
 static PartViews views(Species& s) {
     return PartViews{s.ptr<double>(Species::X), s.ptr<double>(Species::Y), s.ptr<double>(Species::Z),
                      s.ptr<double>(Species::UX), s.ptr<double>(Species::UY), s.ptr<double>(Species::UZ),
-                     s.ptr<double>(Species::W), s.zslot >= 0 ? s.ptr<int>(s.zslot) : nullptr};
+                     s.ptr<double>(Species::W), s.zslot >= 0 ? s.ptr<int>(s.zslot) : nullptr,
+                     s.slot("t_birth") >= 0 ? s.ptr<double>(s.slot("t_birth")) : nullptr};
 }
 
 // ---------------------------------------------------------------- push kernels
@@ -31,12 +34,14 @@ struct PushParams {
     Pusher pusher;
     double xf;                     // Domain::xfreeze
     QuadView quad;                 // external quadrupoles (external.hpp; n = 0: none)
+    double cap;                    // Domain::reach_cap in cells (0: none): a larger move along y or z removes the particle
+    AnView an;                     // analytic lasers (analytic_laser.hpp; na = 0: none near this box now)
 };
 
 static PushParams params(const Species& sp, const Domain& d, Pusher pusher) {
     const double dt = d.dt();
     return PushParams{dt, sp.q * dt / sp.m, sp.q, {1.0 / d.h[0], 1.0 / d.h[1], 1.0 / d.h[2]},
-                      {d.lo(0), d.lo(1), d.lo(2)}, pusher, d.xfreeze, quadrupoles()};
+                      {d.lo(0), d.lo(1), d.lo(2)}, pusher, d.xfreeze, quadrupoles(), double(d.reach_cap), analytic_view()};
 }
 
 // ---------------------------------------------------------------- external quadrupoles (external.hpp)
@@ -70,15 +75,30 @@ HD inline bool move_one(const typename G::FieldViews& F, const PartViews& P, lon
                         double r1[3]) {
     if (P.x[p] >= c.xf) return false;              // entry columns of the moving window: not yet pushed
     r0[0] = P.x[p] - c.lo[0]; r0[1] = P.y[p] - c.lo[1]; r0[2] = P.z[p] - c.lo[2];
-    double E[3], B[3], u[3] = {P.ux[p], P.uy[p], P.uz[p]};
+    double E[3], B[3], u[3] = {P.ux[p], P.uy[p], P.uz[p]}, dv[3];
+    bool sub = false;
     if (c.pusher != Pusher::None) {                // None: pushed before by push_store (decision 15)
         G::template gather<St, O>(F, r0, c.ih, E, B);
         // external quadrupoles (external.hpp), averaged over the x crossed during the kick interval
         if (c.quad.n) c.quad.add(P.x[p], P.y[p], P.z[p], u[0] * c.dt / sqrt(1.0 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), B);
-        push_momentum(c.pusher, P.zs ? c.qmdt * P.zs[p] : c.qmdt, E, B, u);
+        // analytic lasers (analytic_laser.hpp): near a pulse the push is sub-cycled with its field and the drift integrated
+        const double qm = P.zs ? c.qmdt * P.zs[p] : c.qmdt;
+        if (c.an.na) {
+            const double xg[3] = {P.x[p], P.y[p], P.z[p]};
+            sub = an_push(c.an, c.pusher, qm, xg, E, B, P.tb ? P.tb[p] : -1e300, u, dv);
+        }
+        if (!sub) push_momentum(c.pusher, qm, E, B, u);
     }
     const double ig = c.dt / sqrt(1.0 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-    r1[0] = r0[0] + u[0] * ig; r1[1] = r0[1] + u[1] * ig; r1[2] = r0[2] + u[2] * ig;
+    if (!sub) { dv[0] = u[0] * ig; dv[1] = u[1] * ig; dv[2] = u[2] * ig; }
+    if (c.cap > 0 && (fabs(dv[1]) * c.ih[1] > c.cap || fabs(dv[2]) * c.ih[2] > c.cap)) {
+        // numerics.reach_perp (decision 126): the guards cannot hold this move; the particle is removed before its deposit
+        // (moved beyond the open x edge, migrate() drops it and counts its energy as lost; its charge vanishes in place)
+        P.ux[p] = u[0]; P.uy[p] = u[1]; P.uz[p] = u[2];
+        P.x[p] = 1e30;
+        return false;
+    }
+    r1[0] = r0[0] + dv[0]; r1[1] = r0[1] + dv[1]; r1[2] = r0[2] + dv[2];
     P.ux[p] = u[0]; P.uy[p] = u[1]; P.uz[p] = u[2];
     P.x[p] = r1[0] + c.lo[0]; P.y[p] = r1[1] + c.lo[1]; P.z[p] = r1[2] + c.lo[2];
     r1[0] = P.x[p] - c.lo[0]; r1[1] = P.y[p] - c.lo[1]; r1[2] = P.z[p] - c.lo[2];
@@ -373,6 +393,50 @@ template <class G, class St, int O> void push_store_impl(Species& sp, Fields& f,
 }
 void push_store(Species& s, Fields& f, const Domain& d, Pusher pusher, int order, double* EB) {
     with_stagger(d, order, [&](auto geo, auto st, auto o) { push_store_impl<decltype(geo), decltype(st), decltype(o)::value>(s, f, d, pusher, EB); });
+}
+
+// numerics.beam_split (particles.hpp, decision 126)
+template <class G, class St, int O>
+void push_split_impl(Species& sp, Fields& fp, Fields& fm, const Domain& d, Pusher pusher, bool fixed) {
+    const PushParams c = params(sp, d, pusher);
+    const bool fx = fixed;
+    const typename G::FieldViews Fp = G::views(fp), Fm = G::views(fm);
+    const PartViews P = views(sp);
+    par_for(long(sp.size()), [=] HD(long p) {
+        const int z[3] = {0, 0, 0};
+        double r0[3], r1[3];
+        if (!move_one<G, St, O>(fx || P.ux[p] < 0 ? Fp : Fm, P, p, c, r0, r1)) return;
+        deposit_one<G, St, O>(fx || P.ux[p] < 0 ? Fm : Fp, z, P, p, c, r0, r1, Atomic{});
+    });
+}
+void push_and_deposit_split(Species& s, Fields& fp, Fields& fm, const Domain& d, Pusher pusher, int order, bool fixed) {
+    with_stagger(d, order, [&](auto geo, auto st, auto o) {
+        push_split_impl<decltype(geo), decltype(st), decltype(o)::value>(s, fp, fm, d, pusher, fixed);
+    });
+}
+
+template <class G, class St, int O>
+void push_store_split_impl(Species& sp, Fields& fp, Fields& fm, const Domain& d, Pusher pusher, double* EB, bool fixed) {
+    const PushParams c = params(sp, d, pusher);
+    const bool fx = fixed;
+    const typename G::FieldViews Fp = G::views(fp), Fm = G::views(fm);
+    const PartViews P = views(sp);
+    par_for(long(sp.size()), [=] HD(long p) {
+        double* o = EB + 9 * p;
+        if (P.x[p] >= c.xf) { for (int k = 0; k < 9; ++k) o[k] = 0; return; }
+        const double r0[3] = {P.x[p] - c.lo[0], P.y[p] - c.lo[1], P.z[p] - c.lo[2]};
+        double E[3], B[3], u[3] = {P.ux[p], P.uy[p], P.uz[p]};
+        G::template gather<St, O>(fx || u[0] < 0 ? Fp : Fm, r0, c.ih, E, B);
+        if (c.quad.n) c.quad.add(P.x[p], P.y[p], P.z[p], u[0] * c.dt / sqrt(1.0 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), B);
+        for (int k = 0; k < 3; ++k) { o[k] = E[k]; o[3 + k] = B[k]; o[6 + k] = u[k]; }
+        push_momentum(c.pusher, P.zs ? c.qmdt * P.zs[p] : c.qmdt, E, B, u);
+        P.ux[p] = u[0]; P.uy[p] = u[1]; P.uz[p] = u[2];
+    });
+}
+void push_store_split(Species& s, Fields& fp, Fields& fm, const Domain& d, Pusher pusher, int order, double* EB, bool fixed) {
+    with_stagger(d, order, [&](auto geo, auto st, auto o) {
+        push_store_split_impl<decltype(geo), decltype(st), decltype(o)::value>(s, fp, fm, d, pusher, EB, fixed);
+    });
 }
 
 template <class G, class St, int O> void rho_impl(const Species& sp, Field& rho, const Domain& d, double x0, double x1, bool range) {

@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
         if (comm.rank == 0) c.summary(stdout, comm.size);
         if (comm.rank == 0) medium_summary(stdout, c);
         if (comm.rank == 0) ionization_summary(stdout, c);
+        if (comm.rank == 0) analytic_summary(stdout, c, c.dt());
         if (comm.rank == 0) qed_summary(stdout, c);
         if (comm.rank == 0) collisions_summary(stdout, c);
         if (comm.rank == 0) boost_summary(stdout, c);
@@ -44,6 +46,14 @@ int main(int argc, char** argv) {
             comm.barrier();
             Simulation sim(c, comm);
             sim.init(restart);
+            qed_warnings(sim, stderr);                 // collective (decision 128): QED physics a deck setting leaves out
+            if (comm.rank == 0 && c.reach_perp > 0) {
+                const double cdt = sim.dom.dt();
+                std::fprintf(stderr, "warning: numerics.reach_perp = %d: particles moving more than %d cells along y or z per step "
+                                     "are removed (for v = c: angles above %.3g mrad in y, %.3g mrad in z); counts at the end\n",
+                             c.reach_perp, c.reach_perp, 1e3 * std::atan(c.reach_perp * sim.dom.h[1] / cdt),
+                             1e3 * std::atan(c.reach_perp * sim.dom.h[2] / cdt));
+            }
             bool fresh = true;
             FILE* f = comm.rank == 0 ? open_log(c.dir + "/diag.txt", sim.restart_step, fresh) : nullptr;
             fresh = comm.allreduce_max(comm.rank == 0 && fresh ? 1.0 : 0.0) > 0;   // diagnostics() is collective
@@ -90,6 +100,7 @@ int main(int argc, char** argv) {
             if (!stopped && sim.istep % c.every) sim.diagnostics(f, false);
             if (!stopped) sim.pipeline.finish(sim);      // e.g. the lab-frame snapshots of a boosted run
             absorber_report(sim, stdout);                // collective: the particles removed in the absorbing layers
+            reach_report(sim, stdout);                   // collective: the particles removed by numerics.reach_perp
             if (comm.rank == 0) {
                 std::fclose(f);
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count();

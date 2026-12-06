@@ -80,6 +80,7 @@ void rz_add_laser_inflow(FieldsRZ& f, const std::vector<LaserConfig>& lasers, co
     std::vector<LaserConfig> on;
     for (const LaserConfig& L : lasers)
         if (L.enabled && !L.antenna) on.push_back(L);   // antenna lasers: boost_antenna.cpp
+    for (LaserConfig& L : on) laser_envelope_device(L);
     if ((on.empty() && files.empty()) || comm.nbr[0][0] >= 0) return;
     f.inflow.push_back([on, files](FieldsRZ& F, double t) {
         if (F.dom().wx != 0) return;            // after the first window shift the inbound T stays 0

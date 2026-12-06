@@ -8,7 +8,7 @@
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 SK="$SRC/skills/vlpl-simulation"
 # examples/<name>.deck copied into the skill (the skill's own decks are not listed here)
-DECKS="rz_lwfa lwfa_window rz_lwfa_boost rz_ionization qed_collision collisions_2d plasma_mirror_2d rz_medium solid_target rz_corrugated_pipe"
+DECKS="rz_lwfa lwfa_window rz_lwfa_boost rz_ionization rz_side_injection qed_collision collisions_2d plasma_mirror_2d rz_medium solid_target rz_corrugated_pipe"
 OTHER="bench/rz_dielectric/dwa.deck:examples/dwa.deck research/rz_structure/make_bunch.py:scripts/make_bunch.py"
 MODE=$1
 TMP=$(mktemp -d)

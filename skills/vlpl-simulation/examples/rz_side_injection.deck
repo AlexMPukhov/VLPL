@@ -1,0 +1,102 @@
+# Analytic lasers (docs/specs/analytic_laser.md, decision 129): two spots of crossed UV pulses (266 nm, along x and along y,
+# both polarised along z) ionize helium at z = 6 um and z = 10 um, the second one D / c = 13.34 fs later. The pulses act only
+# on the particles (ionization in sub-steps that resolve the carrier, the sub-cycled push); the grid carries the fields of
+# the born electrons. The electrons carry their birth time (t_birth) and the spot that born them (spot = 1, 2);
+# out_rz_side_injection/bunching.txt holds |<exp(i k z)>| for a scan of wavelengths, in total and per spot.
+#   build/vlpl examples/rz_side_injection.deck
+grid {
+  geometry   = rz
+  modes      = 3                # m = 0, 1, 2 (a crossed pair needs m = 0, 4, 8 for the ionized region; here kept small)
+  lambda0    = 0.8 um
+  nz         = 256              # 12.8 um
+  nr         = 64               # 3.2 um
+  dz         = 0.05 um          # lambda0 / 16 = 3 UV periods per step: the carrier lives in the sub-steps
+  dr         = 0.05 um
+  boundary_z = open
+  boundary_r = absorbing
+  r_absorber_cells = 8
+  t_end      = 50 fs
+}
+
+numerics {
+  solver = irip
+  shape  = 2
+}
+
+analytic_laser x1 {
+  wavelength   = 266 nm
+  a0           = 0.0065
+  waist        = 1 um
+  z_focus      = 6 um
+  direction    = x
+  polarization = z
+  duration     = 12 fs
+  t_peak       = 18 fs
+  spot         = 1
+}
+analytic_laser y1 {
+  wavelength   = 266 nm
+  a0           = 0.0065
+  waist        = 1 um
+  z_focus      = 6 um
+  direction    = y
+  polarization = z
+  duration     = 12 fs
+  t_peak       = 18 fs
+  spot         = 1
+}
+analytic_laser x2 {
+  wavelength   = 266 nm
+  a0           = 0.0065
+  waist        = 1 um
+  z_focus      = 10 um
+  direction    = x
+  polarization = z
+  duration     = 12 fs
+  t_peak       = 31.3426 fs      # 18 fs + 4 um / c
+  spot         = 2
+}
+analytic_laser y2 {
+  wavelength   = 266 nm
+  a0           = 0.0065
+  waist        = 1 um
+  z_focus      = 10 um
+  direction    = y
+  polarization = z
+  duration     = 12 fs
+  t_peak       = 31.3426 fs
+  spot         = 2
+}
+
+species helium {
+  element              = He
+  ionization           = adk
+  ionization_electrons = electrons
+  density              = 1e-4
+  zmin                 = 4 um
+  zmax                 = 12 um
+  rmax                 = 2 um
+  ppc_z                = 2
+  ppc_r                = 2
+  ppc_theta            = 8
+  mobile               = false
+}
+
+species electrons {
+  charge  = -1
+  mass    = 1
+  density = 0
+}
+
+bunching {
+  species    = electrons
+  lambda_min = 1 um
+  lambda_max = 6 um
+  n_lambda   = 26
+  every      = 50
+}
+
+output {
+  dir   = out_rz_side_injection
+  every = 50
+}

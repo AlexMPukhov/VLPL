@@ -114,3 +114,30 @@ void absorber_report(Simulation& s, FILE* f) {
         std::fprintf(f, " %s %.0f (%.4g pC)%s", s.species[i].name.c_str(), v[2 * i], v[2 * i + 1] * pc, i + 1 < S ? "," : "");
     std::fprintf(f, "\n");
 }
+
+// numerics.reach_perp (decisions 126, 128): the macro-particles removed because they moved more than reach_perp cells along y
+// or z in one step, per species, with their share of the species' weight (removed / (removed + present)). Collective.
+void reach_report(Simulation& s, FILE* f) {
+    if (s.cfg.reach_perp <= 0) return;
+    const size_t S = s.species.size();
+    std::vector<double> v(3 * S);
+    for (size_t i = 0; i < S; ++i) {
+        Species& sp = s.species[i];
+        const long n = long(sp.size());
+        const double* W = n ? sp.ptr<double>(Species::W) : nullptr;
+        v[3 * i] = sp.reach_count; v[3 * i + 1] = sp.reach_weight;
+        v[3 * i + 2] = n ? par_sum(n, [=] HD(long p) { return W[p]; }) : 0.0;
+    }
+    if (S) s.comm.allreduce_sum(v.data(), int(3 * S));           // collective
+    if (s.comm.rank != 0 || !f) return;
+    double all = 0;
+    for (size_t i = 0; i < S; ++i) all += v[3 * i];
+    std::fprintf(f, "%sremoved by numerics.reach_perp = %d (a move of more than %d cells along y or z per step):",
+                 all > 0 ? "warning: " : "", s.cfg.reach_perp, s.cfg.reach_perp);
+    for (size_t i = 0; i < S; ++i) {
+        const double tot = v[3 * i + 1] + v[3 * i + 2];
+        std::fprintf(f, " %s %.0f (%.3g %% of its weight)%s", s.species[i].name.c_str(), v[3 * i],
+                     tot > 0 ? 100 * v[3 * i + 1] / tot : 0.0, i + 1 < S ? "," : "");
+    }
+    std::fprintf(f, "\n");
+}

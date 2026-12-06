@@ -1,7 +1,7 @@
 # Overdense targets, high harmonics (HHG / CHF) and TNSA: physics constraints (track O)
 
 Status: planning spec (Alexander + cloud session, 2026-10-28). Roadmap track O. Numbers from the per-mode
-analysis of the box closure (`research/irip_rz/`, `docs/specs/implicit_rip.md`) and the iRIP paper (in preparation).
+analysis of the box closure (`research/irip_rz/`, `docs/specs/implicit_rip.md`) and the iRIP paper (arXiv:2612.01243).
 
 ## Idea
 The dispersionless axis x is chosen along the direction of the most demanding radiation: for harmonics

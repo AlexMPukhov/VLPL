@@ -47,6 +47,8 @@ struct Domain {
     int ext(int a) const { return n[a] + 2 * gw(a); }           // stored cells along axis a
     long wx = 0;                   // cells the moving window has shifted along +x (docs/specs/moving_window.md)
     double xfreeze = 1e300;        // particles at x >= xfreeze are not pushed (the window's entry columns)
+    int reach_cap = 0;             // numerics.reach_perp: > 0: the guards hold a transverse move of this many cells per step; a particle that
+                                   // would move further along y or z is removed before its deposit (decision 126)
     Solver solver = Solver::RipCC;
     double tau = 0;                // time step; 0: h_x (RIP-CC, c dt = h_x)
     long cell0(int a) const { return off[a] + (a == 0 ? wx : 0); }   // absolute index of local cell 0

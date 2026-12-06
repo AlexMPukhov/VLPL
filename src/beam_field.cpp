@@ -32,9 +32,18 @@ static void dft(cplx* a, int n, long s, int sign, std::vector<cplx>& tmp) {
         }
         return;
     }
+    // the twiddles e^{sign 2 pi i m / n} once per (n, sign) (std::polar per term made the setup of a 480 x 180 x 600 box take
+    // most of an hour; decision 126); the same values as before
+    static thread_local std::vector<cplx> tw;
+    static thread_local int tw_n = 0, tw_sign = 0;
+    if (tw_n != n || tw_sign != sign) {
+        tw.resize(size_t(n));
+        for (int m = 0; m < n; ++m) tw[size_t(m)] = std::polar(1.0, sign * 2 * M_PI * double(m) / n);
+        tw_n = n; tw_sign = sign;
+    }
     for (int k = 0; k < n; ++k) {
         cplx sum = 0;
-        for (int j = 0; j < n; ++j) sum += a[j * s] * std::polar(1.0, sign * 2 * M_PI * double(long(j) * k % n) / n);
+        for (int j = 0; j < n; ++j) sum += a[j * s] * tw[size_t(long(j) * k % n)];
         tmp[size_t(k)] = sum;
     }
     for (int k = 0; k < n; ++k) a[k * s] = tmp[size_t(k)];
@@ -247,7 +256,8 @@ static void steady_beam_field(Fields& f, const std::vector<double>& R, double be
     comm.exchange(d, {&f.ex, &f.ey, &f.ez, &f.bx, &f.by, &f.bz});
 }
 
-void add_beam_field(Fields& f, const Field& rho, double beta, const Domain& d, Comm& comm, bool steady) {
+void add_beam_field(Fields& f, const Field& rho, double beta, const Domain& d, Comm& comm, bool steady, bool slice_neutral,
+                    bool local) {
     const int NX = d.N[0], NY = d.N[1], NZ = d.N[2];
     const long nyz = long(NY) * NZ;
     // 1. global rho (each rank its owned cells), summed over the ranks
@@ -278,13 +288,14 @@ void add_beam_field(Fields& f, const Field& rho, double beta, const Domain& d, C
             ex0[size_t(i) + 1] = ex0[size_t(i)] + d.h[0] * P[size_t(i) * nyz].real() / double(nyz);
             P[size_t(i) * nyz] = 0;
         }
-        double c = ex0[size_t(NX)];                                   // beta > 0: Ex0(NX) = 0
+        double c = beta > 0 ? ex0[size_t(NX)] : 0.0;                  // beta > 0: Ex0(NX) = 0; beta < 0: Ex0(0) = 0
         if (beta == 0) {
             c = 0;
             for (double v : ex0) c += v;
             c /= double(NX + 1);                                      // sum_{i=0..NX} Ex0(i) = 0
         }
         for (double& v : ex0) v -= c;
+        if (slice_neutral) std::fill(ex0.begin(), ex0.end(), 0.0);    // decision 126: the slice-neutral box has no Ex0
     }
     // Per mode the boost factor is clamped at the cell-resolved pancake, gamma^2 h_x^2 K <= 4 (a >= 0): beyond it the
     // continuum pancake 1 / (gamma k_perp) is thinner than h_x / 2, and the operator with a < 0 has the undamped
@@ -293,7 +304,7 @@ void add_beam_field(Fields& f, const Field& rho, double beta, const Domain& d, C
     // Poisson problem) and Ex = -(rho(i) - rho(i-1)) h_x / 4 inside the beam only; the Gauss law stays exact.
     // Explicit RIP-CC only (Alexander, 2026-11-11, decision 99): iRIP keeps the unclamped Gauss-law field, which the clamp
     // turned into a 1 -> 12 nm emittance jump of the Fig. 4 beam (the clamped field is RIP-CC's local state, not iRIP's).
-    const bool clamp = d.solver == Solver::RipCC;
+    const bool clamp = d.solver == Solver::RipCC || local;            // local: decision 126
     const double g2 = 1.0 / (1.0 - beta * beta), ihx2 = 1.0 / (g2 * d.h[0] * d.h[0]);
     std::vector<cplx> Q(P.size());                                    // phi / gamma_eff^2 per mode, for Ex
     std::vector<cplx> cp, dp;
@@ -365,5 +376,34 @@ void remove_mean_current(Fields& f, const Domain& d, Comm& comm) {
         const double m = s[a] / n;
         for_owned(d, [=] HD(int i, int j, int k) { V(i, j, k) -= m; });
     }
+    comm.exchange(d, {&f.jx, &f.jy, &f.jz});
+}
+
+void remove_slice_mean_current(Fields& f, const Domain& d, Comm& comm) {
+    const int nx = d.n[0], ny = d.n[1], nz = d.n[2], NX = d.N[0];
+    Buf<double> sb(size_t(3) * size_t(nx));
+    double* S = sb.data();
+    const FV Jx = f.jx.view(), Jy = f.jy.view(), Jz = f.jz.view();
+    par_for(nx, [=] HD(long q) {                         // the slice sums of the owned cells
+        const int i = int(q);
+        double a = 0, b = 0, c = 0;
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j) { a += Jx(i, j, k); b += Jy(i, j, k); c += Jz(i, j, k); }
+        S[q] = a; S[nx + q] = b; S[2 * nx + q] = c;
+    });
+    const std::vector<double> h = sb.host();
+    std::vector<double> G(size_t(3) * size_t(NX), 0.0);  // global slices (ranks along y, z add their parts)
+    for (int a = 0; a < 3; ++a)
+        for (int i = 0; i < nx; ++i) G[size_t(a) * NX + size_t(d.off[0] + i)] = h[size_t(a) * nx + size_t(i)];
+    comm.allreduce_sum(G.data(), int(G.size()));
+    std::vector<double> m(size_t(3) * size_t(nx));
+    const double inv = 1.0 / (double(d.N[1]) * double(d.N[2]));
+    for (int a = 0; a < 3; ++a)
+        for (int i = 0; i < nx; ++i) m[size_t(a) * nx + size_t(i)] = G[size_t(a) * NX + size_t(d.off[0] + i)] * inv;
+    sb.upload(m);
+    const double* M = sb.data();
+    for_owned(d, [=] HD(int i, int j, int k) {
+        Jx(i, j, k) -= M[i]; Jy(i, j, k) -= M[nx + i]; Jz(i, j, k) -= M[2 * nx + i];
+    });
     comm.exchange(d, {&f.jx, &f.jy, &f.jz});
 }

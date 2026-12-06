@@ -439,12 +439,22 @@ void migrate(const std::vector<Species*>& sp, const Domain& d, Comm& comm, doubl
                     std::memcpy(&xa, v + 8 * a, 8);
                     const int dir = xa < lo ? 0 : (xa >= hi ? 1 : -1);
                     if (dir < 0) { keep_row(keep[size_t(k)], v, R); continue; }
-                    if (comm.nbr[a][dir] < 0) { s.lost_energy += row_kinetic(v, s.m, s.photon); continue; }   // open boundary: particle leaves
+                    if (comm.nbr[a][dir] < 0) {                      // open boundary: particle leaves
+                        s.lost_energy += row_kinetic(v, s.m, s.photon);
+                        if (a == 0 && xa >= 1e29) {                  // removed by numerics.reach_perp (particles.cpp sets x = 1e30)
+                            double w;
+                            std::memcpy(&w, v + 8 * Species::W, 8);
+                            s.reach_count += 1; s.reach_weight += w;
+                        }
+                        continue;
+                    }
                     const size_t at = msg[dir].size();
                     msg[dir].insert(msg[dir].end(), v, v + R);
                     if (d.periodic[a]) {                             // wrap at the global boundary (in the copy sent)
-                        if (xa < 0) xa += L;
-                        else if (xa >= L) xa -= L;
+                        // any number of box lengths (decision 126: a photon at 0.1 rad crosses a box of 27 nm along z in one step
+                        // of c dt = 0.33 um; the single +-L left it outside, and a pair made there gathered fields out of range)
+                        xa -= L * std::floor(xa / L);
+                        if (xa >= L) xa = 0;                         // round-off of floor at xa = -tiny
                         std::memcpy(msg[dir].data() + at + 8 * a, &xa, 8);
                     }
                 }
