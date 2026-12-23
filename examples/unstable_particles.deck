@@ -1,0 +1,61 @@
+# Unstable particles (decision 135, docs/specs/species.md): a muon bunch (species = muon+, PDG mass and lifetime) and a warm
+# population of a short-lived test particle (charge 1, the pion mass, lifetime 20 fs instead of 26 ns, so that the decay is
+# visible within the run) in a plasma. dir/decay.txt: decayed macro-particles and weights per species; the muons do not
+# decay within 40 fs (gamma tau_mu ~ 0.7 ms). Run: build/vlpl examples/unstable_particles.deck
+grid {
+  lambda0 = 0.8 um
+  nx = 64
+  ny = 16
+  nz = 16
+  dx = 0.05 um
+  dy = 0.2 um
+  dz = 0.2 um
+  t_end = 40 fs
+}
+numerics {
+  seed = 5
+}
+species e {
+  charge = -1
+  mass = 1
+  density = 0.01
+  ppc_x = 2
+  ppc_y = 2
+  ppc_z = 2
+  uth_x = 0.01
+  uth_y = 0.01
+  uth_z = 0.01
+}
+species i {
+  species = proton
+  density = 0.009
+  ppc_x = 2
+  ppc_y = 2
+  ppc_z = 2
+}
+species x {
+  charge = 1
+  mass = 273.1324399
+  lifetime = 20 fs
+  density = 0.001
+  ppc_x = 2
+  ppc_y = 2
+  ppc_z = 2
+  ux = 1
+  uth_x = 0.5
+  uth_y = 0.5
+  uth_z = 0.5
+}
+bunch mu {
+  species = muon+
+  charge = 1 pC
+  energy = 50 MeV
+  sigma_x = 0.3 um
+  sigma_z = 0.3 um
+  z_center = 1.6 um
+  macroparticles = 4000
+}
+output {
+  dir = unstable_out
+  every = 20
+}

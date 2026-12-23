@@ -27,6 +27,8 @@
 # Breit-Wheeler pairs: examples/qed_cascade.deck in a small box (decision 96), qed.txt too; the same with iRIP at 4 x the step,
 # and in the boosted frame with lab snapshots, also across restarts (decision 117).
 # Analytic lasers: examples/rz_side_injection.deck (docs/specs/analytic_laser.md), ionization.txt and bunching.txt too.
+# Unstable particles: examples/unstable_particles.deck and an RZ deck (decision 135, docs/specs/species.md), decay.txt too.
+# iRIP with ranks along x and y (decision 144): rank grids 2 x 2, NP/2 x 2, 2 x NP/2 against 1 rank, and test_irip_ysplit.
 #   make MPI=1 BUILD=build-mpi && sh tests/mpi.sh build-mpi/vlpl
 # NP: the number of ranks compared with 1 (default 8; "8 ranks" above means NP ranks), e.g. NP=4 on one node with
 # 4 GPUs (bench/jupiter/check.sbatch).
@@ -463,10 +465,11 @@ for np in 1 $NP; do
 done
 compare mpi_tfsfpw_1/diag.txt mpi_tfsfpw_$NP/diag.txt " (TFSF plane wave at 30 deg onto a slab, absorbing x)"
 xcompare mpi_tfsfpw_1/xflux.txt mpi_tfsfpw_$NP/xflux.txt " (xflux of the reflected plane wave)"
-# the same focused beam at 30 deg with the exact plane waves at the TFSF plane (decision 65), absorbing x
+# the same focused beam at 30 deg with the exact plane waves at the TFSF plane (decision 65), absorbing x; shape 1: at step 100, before the
+# pulse arrives, the energies are round-off (relative difference 1.2e-9 with shape 1, 1.7e-8 with shape 2; later <= 1.1e-11 for both)
 for np in 1 $NP; do
     $MPIRUN -np $np $EXE examples/tfsf_oblique.deck grid.t_end=50fs output.every=100 "species electrons.density=0.5" \
-        "species protons.density=0.5" grid.boundary_x=absorbing grid.x_absorber_cells=32 laser.tfsf_incident=modes \
+        "species protons.density=0.5" grid.boundary_x=absorbing grid.x_absorber_cells=32 laser.tfsf_incident=modes numerics.shape=1 \
         output.dir=mpi_tfsfm_$np > /dev/null
 done
 compare mpi_tfsfm_1/diag.txt mpi_tfsfm_$NP/diag.txt " (TFSF plane with exact plane waves at 30 deg onto a slab, absorbing x)"
@@ -725,8 +728,8 @@ xcompare mpi_rzts_1/xflux.txt mpi_rzts_$NP/xflux.txt " (xflux: RZ TFSF plane, z 
 # the mirror crossing the rank boundaries), RZ (Lorentz glass and a collisional plasma, ranks along z) and the implicit mover with a
 # medium (the streaming plasma through a Drude layer at omega_p dt = 4.5); diag.txt and medium.txt (K, dissipated) to 1e-11
 # (medium_tol = 1e-13: the GMRES iteration count may differ by the summation order)
-mcompare() {     # 1-rank medium.txt, N-rank medium.txt, label
-python3 - "$1" "$2" "$3" <<'PY'
+mcompare() {     # 1-rank medium.txt, N-rank medium.txt, label[, limit of K and W_dissipated relative to themselves]
+python3 - "$1" "$2" "$3" ${4:-} <<'PY'
 import os, sys
 a=[l.split() for l in open(sys.argv[1]) if not l.startswith('#')]
 b=[l.split() for l in open(sys.argv[2]) if not l.startswith('#')]
@@ -737,6 +740,10 @@ for x,y in zip(a,b):
         worst=max(worst,abs(float(x[c])-float(y[c]))/max(abs(float(x[4])),1e-300))
 print("mpi%s: 1 vs %s ranks, max difference of K, W_dissipated, the balance %.1e of the total; GMRES iterations %s / %s"
       % (sys.argv[3], os.environ["NP"], worst, a[-1][6], b[-1][6]))
+if len(sys.argv)>4:      # K and W_dissipated are far below the total here: compare each with itself too (from the first output step on)
+    own=[max(abs(float(x[c])-float(y[c]))/abs(float(x[c])) for x,y in zip(a[1:],b[1:])) for c in (2,3)]
+    print("mpi%s: K relative to itself %.1e, W_dissipated %.1e (K %s, W_dissipated %s at the end)" % (sys.argv[3], *own, a[-1][2], a[-1][3]))
+    if not max(own)<float(sys.argv[4]): sys.exit(1)
 sys.exit(0 if worst<1e-11 else 1)
 PY
 }
@@ -1077,6 +1084,16 @@ for np in 1 $NP; do
 done
 compare mpi_pairs_1/diag.txt mpi_pairs_$NP/diag.txt " (QED: Breit-Wheeler pairs, cascade)"
 pcompare mpi_pairs_1/qed.txt mpi_pairs_$NP/qed.txt " (QED pairs: qed.txt)"
+# The same cascade with the one-loop corrections (decision 134): a(chi_e) in T-BMT and the vacuum birefringence of the photons
+for np in 1 $NP; do
+    $MPIRUN -np $np $EXE examples/qed_cascade.deck grid.ny=24 grid.nz=24 laser.waist=1.5um laser.waist_z=1.5um \
+        "species electrons.ymin=1.42um" "species electrons.ymax=2.42um" "species electrons.zmin=1.42um" "species electrons.zmax=2.42um" \
+        "species electrons.ppc_x=2" "species electrons.ppc_y=1" "species electrons.ppc_z=1" \
+        qed.anomalous_moment=field_dependent qed.birefringence=true output.dir=mpi_loop_$np > /dev/null
+done
+compare mpi_loop_1/diag.txt mpi_loop_$NP/diag.txt " (QED: cascade with a(chi_e) and birefringence)"
+pcompare mpi_loop_1/qed.txt mpi_loop_$NP/qed.txt " (QED with a(chi_e) and birefringence: qed.txt)"
+if cmp -s mpi_pairs_1/qed.txt mpi_loop_1/qed.txt; then echo "mpi (QED one-loop): FAILED, qed.txt unchanged by the keys"; exit 1; fi
 # The same cascade with iRIP at c dt = h_x = 0.16 um = h_perp, 4 times the RIP-CC step of the deck (RIP-CC rejects it:
 # h_x^2 (1/h_y^2 + 1/h_z^2) = 2); ranks along x only (the partitioned solve), the beam keeps its macro-particle number
 for np in 1 $NP; do
@@ -1248,3 +1265,184 @@ done
 compare mpi_rzside_1/diag.txt mpi_rzside_$NP/diag.txt " (analytic lasers: crossed UV spots in helium, RZ, $NP ranks along z)"
 icompare mpi_rzside_1/ionization.txt mpi_rzside_$NP/ionization.txt " (analytic lasers: ionization.txt)"
 wcompare mpi_rzside_1/bunching.txt mpi_rzside_$NP/bunching.txt " (analytic lasers: bunching.txt, total and per spot)"
+# Unstable particles (decision 135, docs/specs/species.md): examples/unstable_particles.deck (a muon bunch, a warm short-lived
+# species decaying with probability 1 - exp(-dt / (gamma tau)), protons by name) in Cart3D, and the same particles in RZ
+# (ranks along z). The random numbers hang on the particle ids: decay.txt must agree to the last decayed macro-particle.
+dcompare() {     # 1-rank decay.txt, N-rank decay.txt, label
+python3 - "$1" "$2" "$3" <<'PY'
+import os, sys
+a=[l.split() for l in open(sys.argv[1]) if not l.startswith('#')]
+b=[l.split() for l in open(sys.argv[2]) if not l.startswith('#')]
+assert len(a)==len(b) and a, "different number of lines"
+worst=0
+for x,y in zip(a,b):
+    for c in range(2,len(x)):
+        if (c-2)%3==0: assert x[c]==y[c], "decayed macro-particles differ: %s %s"%(x,y)
+        else: worst=max(worst,abs(float(x[c])-float(y[c]))/max(abs(float(x[c])),1e-300))
+print("mpi%s: 1 vs %s ranks, decayed macro-particles identical (%s), max relative difference of the weights %.1e"
+      % (sys.argv[3], os.environ["NP"], " ".join(a[-1][2::3]), worst))
+sys.exit(0 if worst<1e-10 else 1)
+PY
+}
+cat > mpi_unstable_rz.deck <<'DECK'
+grid {
+  geometry = rz
+  modes = 2
+  lambda0 = 0.8 um
+  nz = 128
+  nr = 32
+  dz = 0.05 um
+  dr = 0.1 um
+  t_end = 40 fs
+}
+numerics {
+  seed = 5
+}
+species e {
+  ppc_theta = 6
+  charge = -1
+  mass = 1
+  density = 0.01
+  uth_z = 0.01
+  uth_x = 0.01
+  uth_y = 0.01
+}
+species i {
+  species = proton
+  density = 0.009
+  ppc_theta = 6
+}
+species x {
+  charge = 1
+  mass = 273.1324399
+  lifetime = 20 fs
+  density = 0.001
+  uz = 1
+  ppc_theta = 6
+  uth_z = 0.5
+  uth_x = 0.5
+  uth_y = 0.5
+}
+bunch mu {
+  species = muon-
+  charge = 1 pC
+  energy = 50 MeV
+  sigma_x = 0.5 um
+  sigma_z = 0.5 um
+  z_center = 3.2 um
+  macroparticles = 4000
+}
+output {
+  every = 20
+}
+DECK
+for np in 1 $NP; do
+    $MPIRUN -np $np $EXE examples/unstable_particles.deck output.dir=mpi_unst_$np > /dev/null
+    $MPIRUN -np $np $EXE mpi_unstable_rz.deck output.dir=mpi_unstrz_$np > /dev/null
+done
+# the Gauss residual holds the charge of the decayed particles (no daughters: their charge stays in E, decision 135)
+compare mpi_unst_1/diag.txt mpi_unst_$NP/diag.txt " (unstable particles, Cart3D)" 1e-1
+dcompare mpi_unst_1/decay.txt mpi_unst_$NP/decay.txt " (unstable particles, Cart3D: decay.txt)"
+compare mpi_unstrz_1/diag.txt mpi_unstrz_$NP/diag.txt " (unstable particles, RZ, $NP ranks along z)" 1e-1
+dcompare mpi_unstrz_1/decay.txt mpi_unstrz_$NP/decay.txt " (unstable particles, RZ: decay.txt)"
+# pi+ -> mu+ nu -> e+ nu nu nu (decision 136): a warm pion beam (lambda0 = 10 m, c dt = 1 m: the pions decay within ~20
+# steps, ~15 % of the muons within the 300 steps) converted one to one into the muon species (with spin) and the muons into
+# the positron species; the Gauss law must hold to round-off (same charge at the same place)
+for geo in cart rz; do
+    if [ $geo = cart ]; then G="  nx = 64\n  ny = 16\n  nz = 16\n  dx = 1 m\n  dy = 2 m\n  dz = 2 m"; P="ux"; T="uth_x"
+    else G="  geometry = rz\n  modes = 2\n  nz = 64\n  nr = 16\n  dz = 1 m\n  dr = 2 m"; P="uz"; T="uth_z"; fi
+    printf "grid {\n  lambda0 = 10 m\n$G\n  t_end = 1000 ns\n}\nnumerics {\n  seed = 3\n}\n" > mpi_pion_$geo.deck
+    printf "species e {\n  charge = -1\n  mass = 1\n  density = 1e-3\n  mobile = false\n}\n" >> mpi_pion_$geo.deck
+    # cart: decay_products = on (default) creates pi_mu and pi_mu_e; rz: the products are named species (muon with spin)
+    if [ $geo = cart ]; then
+        printf "species pi {\n  species = pion+\n  density = 1e-3\n  $P = 1.7\n  $T = 0.4\n  uth_y = 0.4\n}\noutput {\n  every = 20\n}\n" >> mpi_pion_$geo.deck
+    else
+        printf "species pi {\n  species = pion+\n  density = 1e-3\n  $P = 1.7\n  $T = 0.4\n  uth_y = 0.4\n  decay_products = mu\n}\n" >> mpi_pion_$geo.deck
+        printf "species mu {\n  species = mu+\n  density = 0\n  spin = 0 0 0\n  decay_products = ep\n}\nspecies ep {\n  species = positron\n  density = 0\n}\noutput {\n  every = 20\n}\n" >> mpi_pion_$geo.deck
+    fi
+    [ $geo = rz ] && sed -i 's/^species pi {/species pi {\n  ppc_theta = 6/; s/^species e {/species e {\n  ppc_theta = 6/' mpi_pion_$geo.deck
+    for np in 1 $NP; do $MPIRUN -np $np $EXE mpi_pion_$geo.deck output.dir=mpi_pion_${geo}_$np > /dev/null; done
+    compare mpi_pion_${geo}_1/diag.txt mpi_pion_${geo}_$NP/diag.txt " (pi -> mu -> e, $geo)"
+    dcompare mpi_pion_${geo}_1/decay.txt mpi_pion_${geo}_$NP/decay.txt " (pi -> mu -> e, $geo: decay.txt)"
+done
+# iRIP with ranks along x and y (decision 144: an all-to-all within each column of ranks along y before the y transform):
+# 1 rank against the rank grids 2 x 2 (4 ranks), NP/2 x 2 and 2 x NP/2 (NP ranks); periodic, open x with o5, CPML in y and z
+# (box and o5), the implicit mover, a Drude medium, the projection filter on the O4 foil, 2D with the TFSF laser and the
+# side tube (the fast test group test_irip_ysplit on 4 and NP ranks first: x only against x + y on the same ranks)
+for np in 4 $NP; do
+    $MPIRUN -np $np ${EXE%vlpl}tests irip_ysplit > mpi_ytests_$np.txt || { cat mpi_ytests_$np.txt; exit 1; }
+    grep -E "irip ranks|passed" mpi_ytests_$np.txt
+done
+D=examples/streaming_plasma.deck     # set again: D is reassigned above (the boosted-frame loop)
+YG="4:2:2 $NP:$((NP / 2)):2 $NP:2:$((NP / 2))"
+ygrid() {     # label, output prefix, vlpl arguments ...: 1 rank, then each grid of YG compared with it
+    lab=$1; pre=$2; shift 2
+    $MPIRUN -np 1 $EXE "$@" output.dir=${pre}_1 > /dev/null
+    for g in $YG; do
+        np=${g%%:*}; r=${g#*:}; px=${r%%:*}; py=${r#*:}
+        $MPIRUN -np $np $EXE "$@" grid.mpi_x=$px grid.mpi_y=$py output.dir=${pre}_${px}x$py > /dev/null
+        NPS=$NP; NP=$np; compare ${pre}_1/diag.txt ${pre}_${px}x$py/diag.txt " ($lab, $px x $py ranks)"
+        case "$pre" in
+            *thmed*) mcompare ${pre}_1/medium.txt ${pre}_${px}x$py/medium.txt " ($lab, $px x $py ranks: medium.txt)" 1e-8 ;;
+            *med*) mcompare ${pre}_1/medium.txt ${pre}_${px}x$py/medium.txt " ($lab, $px x $py ranks: medium.txt)" ;;
+        esac
+        NP=$NPS
+    done
+}
+ygrid "iRIP x y, periodic" mpi_yi $D numerics.solver=irip grid.dy=0.25um grid.dz=0.25um grid.t_end=100fs output.every=10 \
+    "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
+ygrid "iRIP x y, open x, closure o5" mpi_yo5 $D numerics.solver=irip numerics.closure=o5 grid.dy=0.25um grid.dz=0.25um \
+    grid.boundary_x=open grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
+ygrid "iRIP x y, pml y z" mpi_ypml $D numerics.solver=irip grid.dy=0.25um grid.dz=0.25um grid.boundary_y=pml grid.boundary_z=pml \
+    pml.cells=8 grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
+ygrid "iRIP x y, closure o5, pml y z" mpi_yo5pml $D numerics.solver=irip numerics.closure=o5 grid.dy=0.25um grid.dz=0.25um \
+    grid.boundary_y=pml grid.boundary_z=pml pml.cells=8 grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" \
+    "species electrons.uth_z=0.3"
+ygrid "iRIP x y, implicit mover" mpi_ymov $D numerics.solver=irip numerics.mover=implicit numerics.shape=2 numerics.mover_tol=1e-11 \
+    grid.ny=32 grid.nz=8 grid.dy=0.25um grid.dz=0.25um grid.t_end=60fs output.every=6 "species electrons.uth_y=0.3" \
+    "species electrons.uth_z=0.3"
+ygrid "iRIP x y, Drude medium, implicit mover" mpi_ymed $D numerics.solver=irip numerics.mover=implicit numerics.shape=2 \
+    numerics.mover_tol=1e-11 numerics.medium_tol=1e-13 grid.ny=32 grid.nz=8 grid.dy=0.25um grid.dz=0.25um grid.t_end=60fs \
+    output.every=6 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3" medium.density=0.5 "medium.profile=x > 20 um && x < 41 um"
+# the theta scheme of a stiff medium (decision 145): omega_p dt 6.3 .. 16.7, the density varies along y over the rank cuts, nu dt 1.9;
+# theta = auto (a0 = 10) and 1, explicit and implicit mover; K and W_dissipated against themselves too, and not equal to theta = 1/2
+ythmed() {     # label, output prefix, further arguments
+    lb=$1; pr=$2; shift 2
+    ygrid "$lb" $pr $D numerics.solver=irip numerics.medium_tol=1e-13 grid.ny=32 grid.nz=8 grid.dy=0.25um grid.dz=0.25um \
+        "species electrons.uth_y=0.3" "species electrons.uth_z=0.3" medium.density=4 medium.collision_frequency=0.3 \
+        "medium.profile=(x > 20 um && x < 41 um) * (1 + 0.75 * sin(2 * pi * y / (8 um) + 0.5))" "$@"
+}
+ythmed "iRIP x y, stiff medium n(y), theta = 1/2" mpi_ycnmed grid.t_end=60fs output.every=6
+ythmed "iRIP x y, stiff medium n(y), theta = auto" mpi_ythmeda numerics.medium_theta=auto grid.t_end=60fs output.every=6
+ythmed "iRIP x y, stiff medium n(y), theta = 1" mpi_ythmed1 numerics.medium_theta=1 grid.t_end=60fs output.every=6
+ythmed "iRIP x y, stiff medium n(y), theta = auto, implicit mover" mpi_ythmedi numerics.medium_theta=auto numerics.mover=implicit \
+    numerics.shape=2 numerics.mover_tol=1e-11 grid.t_end=30fs output.every=3
+python3 - mpi_ycnmed_1/medium.txt mpi_ythmeda_1/medium.txt mpi_ythmed1_1/medium.txt <<'PY'
+import math, sys
+W=[[float(v) for v in [l for l in open(f) if not l.startswith('#')][-1].split()] for f in sys.argv[1:]]
+dt=2*math.pi*1.0027
+for py in (2, 4):                               # theta in the cells below and above each y cut (j + 1/2: the cell of J_y), n(y) of the profile
+    s=[]
+    for r in range(py):
+        for j in ((32*r//py-1)%32, 32*r//py):
+            q=(dt/10)**2*4*(1+0.75*math.sin(2*math.pi*(j+0.5)*0.25/8+0.5)); s.append(0.5+0.5*q/(1+q))
+    print("mpi (stiff medium n(y), theta = auto): theta below / above the y cuts of %d ranks along y: %s" % (py, ", ".join("%.3f / %.3f" % (s[2*r], s[2*r+1]) for r in range(py))))
+    assert min(s)>0.6
+d=[abs(w[3]-W[0][3])/W[0][3] for w in W[1:]]
+print("mpi (stiff medium n(y)): W_dissipated against theta = 1/2: auto %.1e, theta = 1 %.1e apart (relative)" % tuple(d))
+sys.exit(0 if min(d)>1e-3 else 1)
+PY
+SO="grid.nx=480 grid.dx=0.05um grid.ny=128 grid.dy=0.15625um grid.nz=10 grid.t_end=60fs output.every=50"
+ygrid "iRIP x y, O4 foil, projection filter" mpi_ysolid examples/solid_target.deck $SO "species electrons.density=10" \
+    "species protons.density=10" numerics.solver=irip
+ygrid "RIP-CC x y, O4 foil, projection filter" mpi_ypsolid examples/solid_target.deck $SO "species electrons.density=10" \
+    "species protons.density=10"
+ygrid "iRIP x y, 2D foil, TFSF modes 30 deg, projection filter" mpi_y2d examples/foil_2d.deck grid.t_end=30fs output.every=20 \
+    numerics.solver=irip
+ygrid "iRIP x y, side tube, closure o5" mpi_yside examples/side_wave.deck output.every=20 numerics.solver=irip numerics.closure=o5
+# every option whose state crosses a rank boundary on several rank grids: tests/mpi_grid.sh, here its cases of the errors of
+# decision 146 (all cases: one job each, CASES=...)
+if [ "$NP" -ge 8 ]; then
+    $MPIRUN -np 8 ${EXE%vlpl}tests irip_zsplit > mpi_ztests_8.txt || { cat mpi_ztests_8.txt; exit 1; }
+    CASES="wmed hcoll pmlz" GRIDS="4x1x1 2x4x1 2x2x2" OUT=mpi_grid_out sh "$(dirname "$0")/mpi_grid.sh" "$EXE" "$MPIRUN"
+fi

@@ -1,5 +1,6 @@
 // Beams from openPMD particle files (src/beam_import.hpp, docs/specs/structure3d.md).
 #include "beam_import.hpp"
+#include "particle_data.hpp"
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -88,6 +89,7 @@ struct BeamFileSource::Impl {
     double f = 1;                                    // weight factor of `charge`
     double zc = 0, gmean = 1;                        // charge centroid along the file's z [m], mean gamma (delivered particles)
     double k0 = 0, wf = 0;
+    double mkg = ME;                                 // mass of a particle [kg] (u = p / (m c))
     // the stream
     std::vector<double> pos[3], mom[3], w;           // the chunk [c0, c0 + clen) of the file, SI and u = p / (m c)
     size_t c0 = 0, clen = 0;
@@ -132,7 +134,7 @@ struct BeamFileSource::Impl {
         }
         // macroWeighted = 1: the record holds the sum over the macroparticle, w^weightingPower times the single particle
         for (size_t q = 0; q < clen; ++q) {
-            const double s = mw ? std::pow(w[q], -wpow) / (ME * CL) : 1.0 / (ME * CL);
+            const double s = mw ? std::pow(w[q], -wpow) / (mkg * CL) : 1.0 / (mkg * CL);
             for (int a = 0; a < 3; ++a) mom[a][q] *= s;
         }
     }
@@ -224,11 +226,26 @@ BeamFileSource::BeamFileSource(const BeamFileConfig& c, double lambda0, unsigned
     const size_t n = F.count(g + "position/x");
     I->n = n;
     if (n == 0) F.fail("species '" + sp + "' holds no particles");
-    const double q = F.exists(g + "charge") ? I->part(g + "charge", 0, 1)[0] : -QE;
-    const double m = F.exists(g + "mass") ? I->part(g + "mass", 0, 1)[0] : ME;
-    if (std::fabs(std::fabs(q) / QE - 1) > 1e-3 || std::fabs(m / ME - 1) > 1e-3)
-        F.fail("species '" + sp + "' is not electrons or positrons (charge " + std::to_string(q) + " C, mass " + std::to_string(m) + " kg)");
-    sign = q < 0 ? -1 : 1;
+    // decision 135: any particle; without the records electrons, or the particle the deck names (species = <name>)
+    const NamedParticle* P = c.particle.empty() ? nullptr : find_particle(c.particle);
+    if (!c.particle.empty() && !P) F.fail("unknown particle " + c.particle + " (" + particle_names() + ")");
+    const double q = F.exists(g + "charge") ? I->part(g + "charge", 0, 1)[0] : (P ? P->charge * QE : -QE);
+    const double m = F.exists(g + "mass") ? I->part(g + "mass", 0, 1)[0] : (P ? particle_mass_me(*P) * ME : ME);
+    if (!(std::fabs(q) > 0) || !(m > 0))
+        F.fail("species '" + sp + "': charge " + std::to_string(q) + " C, mass " + std::to_string(m) + " kg (a charged particle with mass needed)");
+    if (P && (std::fabs(q / (P->charge * QE) - 1) > 1e-3 || std::fabs(m / (particle_mass_me(*P) * ME) - 1) > 1e-3))
+        F.fail("species '" + sp + "' is not " + c.particle + " (charge " + std::to_string(q) + " C, mass " + std::to_string(m) + " kg)");
+    // a particle within 1e-3 of a named one gets its exact values (the file's SI constants may be older)
+    const NamedParticle* near = P;
+    if (!near) {
+        int np;
+        const NamedParticle* T = named_particles(np);
+        for (int k = 0; k < np && !near; ++k)
+            if (std::fabs(q / (T[k].charge * QE) - 1) < 1e-3 && std::fabs(m / (particle_mass_me(T[k]) * ME) - 1) < 1e-3) near = &T[k];
+    }
+    sign = near ? near->charge : q / QE;
+    mass = near ? particle_mass_me(*near) : m / ME;
+    I->mkg = mass * ME;
     I->has_w = F.exists(g + "weighting");
     I->has_py = F.exists(g + "position/y");
     I->has_uy = F.exists(g + "momentum/y");
@@ -252,7 +269,7 @@ BeamFileSource::BeamFileSource(const BeamFileConfig& c, double lambda0, unsigned
         }
         for (int a = 0; a < 6; ++a) I->sd[a] = c.smoothing * std::sqrt(std::max(0.0, m2[a] - m1[a] * m1[a]));
     }
-    if (c.charge > 0) I->f = c.charge / (W * QE);    // rescale to the total charge
+    if (c.charge > 0) I->f = c.charge / (W * QE * std::fabs(sign));   // rescale to the total charge
     // to code units: lengths k0, weight w k0^3 / n_c
     const double k0 = 2 * M_PI / lambda0, w0 = CL * k0, nc = EPS0 * ME * w0 * w0 / (QE * QE);
     I->k0 = k0;
@@ -292,7 +309,7 @@ double BeamFileSource::gamma_mean() const {
 
 BeamParticles BeamFileSource::next(long count) {
     BeamParticles B;
-    B.sign = sign; B.format = format; B.species = species; B.iteration = iteration;
+    B.sign = sign; B.mass = mass; B.format = format; B.species = species; B.iteration = iteration;
 #ifdef RIP_HDF5
     Impl& I = *p_;
     const BeamFileConfig& c = I.c;
@@ -344,8 +361,8 @@ FileMoments file_moments(const BeamParticles& b, double lambda0) {
         for (int a = 0; a < 3; ++a) rr[a] += b.w[k] * d[a] * d[a];
         for (int a = 0; a < 2; ++a) { uu[a] += b.w[k] * du[a] * du[a]; ru[a] += b.w[k] * d[a + 1] * du[a]; }
     }
-    M.Q = W * nc / (k0 * k0 * k0) * QE;
-    M.ekin_mev = (g1 - 1) * mec2;
+    M.Q = W * nc / (k0 * k0 * k0) * QE * std::fabs(b.sign);
+    M.ekin_mev = (g1 - 1) * mec2 * b.mass;
     M.de_rel = std::sqrt(gg / W) / g1;
     for (int a = 0; a < 3; ++a) { M.mean[a] = r1[a] / k0; M.sigma[a] = std::sqrt(rr[a] / W) / k0; }
     for (int a = 0; a < 2; ++a) M.eps_n[a] = std::sqrt(std::max(0.0, rr[a + 1] / W * uu[a] / W - ru[a] * ru[a] / (W * W))) / k0;
@@ -364,7 +381,7 @@ BunchSource::BunchSource(const BeamFileConfig& c, double lambda0, unsigned long 
         throw std::runtime_error(c.path + ": a bunch needs charge > 0, macroparticles >= 1 and an energy above the rest energy");
     rng_->gen.seed(seed * 0x9e3779b97f4a7c15ULL + 54321);
     const double k0 = 2 * M_PI / lambda0, w0 = CL * k0, nc = EPS0 * ME * w0 * w0 / (QE * QE);
-    w_ = g.charge / (QE * double(g.n)) * k0 * k0 * k0 / nc;
+    w_ = g.charge / (QE * std::fabs(g.sign) * double(g.n)) * k0 * k0 * k0 / nc;   // particles per macroparticle
     left_ = g.n;
 }
 
@@ -377,7 +394,8 @@ BeamParticles BunchSource::next(long count) {
     BeamParticles B;
     B.sign = g.sign;
     B.format = "generated";
-    B.species = g.sign < 0 ? "electron" : "positron";
+    B.mass = g.mass;
+    B.species = g.particle;
     B.x.resize(n); B.y.resize(n); B.z.resize(n); B.ux.resize(n); B.uy.resize(n); B.uz.resize(n); B.w.assign(n, w_);
     auto& G = rng_->gen;
     auto& N = rng_->nd;
@@ -408,14 +426,14 @@ void MomentSums::add(const BeamParticles& b) {
     n_ += long(b.size());
 }
 
-FileMoments MomentSums::result(double lambda0) const {
+FileMoments MomentSums::result(double lambda0, double charge, double mass) const {
     FileMoments M;
     M.n = n_;
     if (W_ <= 0) return M;
     const double k0 = 2 * M_PI / lambda0, w0 = CL * k0, nc = EPS0 * ME * w0 * w0 / (QE * QE);
     const double gm = g1_ / W_;
-    M.Q = W_ * nc / (k0 * k0 * k0) * QE;
-    M.ekin_mev = (g0_ + gm - 1) * 0.51099895000;
+    M.Q = W_ * nc / (k0 * k0 * k0) * QE * std::fabs(charge);
+    M.ekin_mev = (g0_ + gm - 1) * 0.51099895000 * mass;
     M.de_rel = std::sqrt(std::max(0.0, g2_ / W_ - gm * gm)) / (g0_ + gm);
     double var[3];
     for (int a = 0; a < 3; ++a) {

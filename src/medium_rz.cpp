@@ -19,9 +19,14 @@ HD inline Cr mzr(const FV& F, int i, int j, int m) { return 0.5 * (gt(F, i, j, m
 //   Et_z = Ez*,  Et_r = [(E_r + B_phi)(i) + (E_r - B_phi)(i+1)] / 2 + D/2 Psi_r - D/4 d_r [Ez*(i+1) - Ez*(i)],
 //   Et_phi = [(E_phi - B_r)(i) + (E_phi + B_r)(i+1)] / 2 + D/2 Psi_phi + D/4 G_phi [Ez*(i+1) - Ez*(i)]  (0 on the axis)
 void medium_current_rz(Medium& Md, const Domain& d, const RadialView g, int modes, const FV Er, const FV Ep, const FV Br,
-                       const FV Bp, const FV Jz, const FV Jr, const FV Jp, const FV Exs, const FV Bxs) {
+                       const FV Bp, const FV Jz, const FV Jr, const FV Jp, const FV Exs, const FV Bxs, const FV Ez0) {
     const double D = d.h[0];
     const int nz = d.n[0], nr = d.n[1];
+    const bool cn = Md.theta == 0.5;                   // decision 145: Crank-Nicolson keeps its own arithmetic
+    const double th0 = Md.theta, a0 = Md.theta_a0;
+    if (!cn && Md.bound) throw std::runtime_error("numerics.medium_theta != 0.5: not with model = bound (yet)");
+    if (!cn) medium_theta_alloc(Md, d);
+    const FV X0 = cn ? Md.wp2[0].view() : Md.xq[0].view(), X1 = cn ? Md.wp2[1].view() : Md.xq[1].view(), X2 = cn ? Md.wp2[2].view() : Md.xq[2].view();
     const FV W0 = Md.wp2[0].view(), W1 = Md.wp2[1].view(), W2 = Md.wp2[2].view();
     const FV O0 = Md.w02[0].view(), O1 = Md.w02[1].view(), O2 = Md.w02[2].view();
     const FV N0 = Md.nu[0].view(), N1 = Md.nu[1].view(), N2 = Md.nu[2].view();
@@ -51,6 +56,29 @@ void medium_current_rz(Medium& Md, const Domain& d, const RadialView g, int mode
                 const double w = W(i, j, k), o = O(i, j, k);
                 return w == 0.0 ? 0.0 : (2 * J(i, j, k) + D * w * E - D * o * P(i, j, k)) / (2 + D * N(i, j, k) + 0.5 * D * D * o + 0.5 * kap * D * D * w);
             };
+            if (!cn) {                                 // decision 145: E^{n+theta} (Ez0 = Ez^n of this slot), no bound atoms
+                auto tcur = [&](const FV& W, const FV& O, const FV& N, const FV& J, const FV& P, double E, double e0, double kap) {
+                    const double w = W(i, j, k);
+                    return medium_u_theta(medium_theta_cell(th0, a0, w, D), D, w, O(i, j, k), N(i, j, k), J(i, j, k), P(i, j, k), E, e0, kap);
+                };
+                // the old fields at the currents: Ez^n at Jz; the means of Er, Ephi at i, i+1 around Jr, Jphi (i+1/2)
+                const double ezc = c ? ez.im : ez.re, erc = c ? er.im : er.re, epc = c ? ep.im : ep.re;
+                auto mid = [&](const FV& f) { return (9 * (f(i, j, k) + f(i + 1, j, k)) - (f(i - 1, j, k) + f(i + 2, j, k))) / 16; };   // fourth order, as in medium.cpp
+                const double e0r = mid(Er), e0p = j > 0 ? mid(Ep) : 0.0;
+                const double uz = tcur(W0, O0, N0, J0, P0, ezc, Ez0(i, j, k), 0.0);
+                const double ur = tcur(W1, O1, N1, J1, P1, erc, e0r, 1.0);
+                const double up = tcur(W2, O2, N2, J2, P2, epc, e0p, 1.0);
+                auto cpl = [&](const FV& W, double u, double E, double e0, double kap) {
+                    const double w = W(i, j, k);
+                    return medium_theta_coupling(medium_theta_cell(th0, a0, w, D), D, w, u, E, e0, kap);
+                };
+                X0(i, j, k) = cpl(W0, uz, ezc, Ez0(i, j, k), 0.0);
+                X1(i, j, k) = cpl(W1, ur, erc, e0r, 1.0);
+                X2(i, j, k) = cpl(W2, up, epc, e0p, 1.0);
+                U0(i, j, k) = uz; U1(i, j, k) = ur; U2(i, j, k) = up;
+                T0(i, j, k) = Jz(i, j, k) + uz; T1(i, j, k) = Jr(i, j, k) + ur; T2(i, j, k) = Jp(i, j, k) + up;
+                continue;
+            }
             const double uz = cur(W0, O0, N0, J0, P0, c ? ez.im : ez.re, 0.0);
             // model = bound: the atoms' own source with the lagged atom current (medium_rz_bound.cpp), then the linear media; the Et
             // seen by the atoms is that minus the linear media's own source

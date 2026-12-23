@@ -67,8 +67,9 @@ MediumConfig mslab(double x0, double x1, double wp2, double nu = 0, double w0 = 
 // L1. The exact energy identity: random fields and random media (wp dt <= 30, collisions, Lorentz), h_y < c dt, periodic,
 //     3D and 2D: W + K + dissipated constant to the tolerance of the linear solve.
 static void medium_energy(Comm& comm) {
-    struct Case { double wpdt, w0dt, nudt; };
-    const Case cases[] = {{3, 0, 0}, {10, 0, 0}, {10, 0, 1}, {2, 4, 0.3}, {30, 0, 0}};
+    struct Case { double wpdt, w0dt, nudt, th; };   // th: numerics.medium_theta (decision 145)
+    const Case cases[] = {{3, 0, 0, 0.5}, {10, 0, 0, 0.5}, {10, 0, 1, 0.5}, {2, 4, 0.3, 0.5}, {30, 0, 0, 0.5},
+                          {10, 0, 1, 0.75}, {2, 4, 0.3, 0.6}, {30, 0, 0, 1.0}, {10, 0, 1, -1}};   // -1: auto
     for (int flat = 1; flat >= 0; --flat) {
         const Domain d = flat ? mdom(comm, 24, 20, 1, 1.0, 0.4, 1.0, true) : mdom(comm, 12, 10, 8, 1.0, 0.4, 0.5, false);
         for (const Case& cs : cases) {
@@ -76,6 +77,7 @@ static void medium_energy(Comm& comm) {
             Medium M;
             M.resize(d);
             M.tol = 1e-13;
+            M.theta = cs.th;
             std::mt19937_64 rng(3 + flat);
             std::normal_distribution<double> nd;
             std::uniform_real_distribution<double> ud;
@@ -107,9 +109,9 @@ static void medium_energy(Comm& comm) {
                 F.step(comm);
                 worst = std::max(worst, std::abs(total(comm, d, F, M) / e0 - 1));
             }
-            char lab[160];
-            std::snprintf(lab, sizeof lab, "medium: W + K + dissipated, random fields and media, %s, wp dt <= %g, w0 dt = %g, nu dt = %g",
-                          flat ? "2D" : "3D", cs.wpdt, cs.w0dt, cs.nudt);
+            char lab[200];
+            std::snprintf(lab, sizeof lab, "medium: W + K + dissipated, random fields and media, %s, wp dt <= %g, w0 dt = %g, nu dt = %g%s",
+                          flat ? "2D" : "3D", cs.wpdt, cs.w0dt, cs.nudt, cs.th == 0.5 ? "" : cs.th < 0 ? ", theta = auto" : fmt(", theta = %g", cs.th).c_str());
             check(lab, worst < 1e-10 && M.stats.unconverged == 0,
                   fmt("max |E/E0 - 1| %.1e", worst) + fmt(", dissipated %.3f E0", M.dissipated / e0) +
                       fmt(", GMRES %.1f iterations per step", double(M.stats.iterations) / M.stats.solves));

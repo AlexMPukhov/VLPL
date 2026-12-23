@@ -487,7 +487,7 @@ void rz_langmuir(Comm& comm) {
 // with electrons absorbed by the wall, the Gauss law per mode is unchanged to round-off. An explicit
 // RIP-CC deck beyond dz^2 (lambda_max + wp^2)/4 = 1 is rejected.
 void rz_deck(Comm& comm) {
-    const char* path = "rz_test_tmp.deck";
+    const std::string path = tmp_deck("rz_test_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 16\n nr = 16\n dz = 0.2 um\n dr = 0.1 um\n"
@@ -529,7 +529,7 @@ void rz_deck(Comm& comm) {
     dk.override_from("numerics.solver=rip_cc");
     try { Config::from_deck(dk); } catch (const std::exception& e) { rejected = std::string(e.what()).find("lambda_max") != std::string::npos; }
     check("rz deck: explicit RIP-CC beyond dz^2 (lambda_max + wp^2) / 4 = 1 rejected", rejected, "");
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 
 // R8. Laser in RZ (step 3): a Gaussian pulse polarised along x enters through the open left z edge
@@ -541,7 +541,7 @@ void rz_deck(Comm& comm) {
 // -3e-3 at dz = lambda/32 and dr = w/20, converging to the paraxial law; spec);
 // E_y = 0 on the axis; nothing remains after the exit; Gauss law and div B at round-off.
 void rz_laser(Comm& comm) {
-    const char* path = "rz_test_laser_tmp.deck";
+    const std::string path = tmp_deck("rz_test_laser_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 0.8 um\n nz = 320\n nr = 40\n dz = 0.05 um\n dr = 0.25 um\n"
@@ -550,7 +550,7 @@ void rz_laser(Comm& comm) {
              "output {\n dir = rz_test_tmp_out\n}\n";
     }
     Config c = Config::from_deck(Deck::read(path));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
     Simulation sim(c, comm);
     sim.init();
     const LaserConfig& L = c.laser;
@@ -594,7 +594,7 @@ void rz_laser(Comm& comm) {
 void rz_window(Comm& comm) {
     for (int run = 0; run < 3; ++run) {                       // rip_cc, irip, irip with shape 2
         const int implicit = run > 0, order = run == 2 ? 2 : 1;
-        const char* path = "rz_test_window_tmp.deck";
+        const std::string path = tmp_deck("rz_test_window_tmp.deck");
         {
             std::ofstream f(path);
             f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 0.8 um\n nz = 64\n nr = 16\n dz = 0.1 um\n"
@@ -608,7 +608,7 @@ void rz_window(Comm& comm) {
               << "\n ppc_r = 2\n ppc_theta = 4\n}\noutput {\n dir = rz_test_tmp_out\n}\n";
         }
         Config c = Config::from_deck(Deck::read(path));
-        if (comm.rank == 0) std::remove(path);
+        std::remove(path.c_str());
         Simulation sim(c, comm);
         sim.init();
         double g = 0, b = 0;
@@ -642,7 +642,7 @@ void rz_restart(Comm& comm) {
     omp_set_num_threads(1);
 #endif
     for (int implicit = 0; implicit < 2; ++implicit) {
-        const char* path = "rz_test_restart_tmp.deck";
+        const std::string path = tmp_deck("rz_test_restart_tmp.deck");
         {
             std::ofstream f(path);
             f << "grid {\n geometry = rz\n modes = 3\n lambda0 = 0.8 um\n nz = 64\n nr = 24\n dz = 0.1 um\n dr = "
@@ -656,7 +656,7 @@ void rz_restart(Comm& comm) {
                  "output {\n dir = rz_test_restart_out\n}\n";
         }
         const Config c = Config::from_deck(Deck::read(path));
-        if (comm.rank == 0) std::remove(path);
+        std::remove(path.c_str());
         Simulation a(c, comm);
         a.init();
         while (!a.finished()) a.step();
@@ -716,7 +716,7 @@ void rz_restart(Comm& comm) {
 // physics of the field and the standard's formula). Also the mesh attributes and the particle axes
 // (openPMD x, y, z = the particles' Y, Z, X).
 void rz_openpmd(Comm& comm) {
-    const char* path = "rz_test_opmd_tmp.deck";
+    const std::string path = tmp_deck("rz_test_opmd_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 8\n nr = 6\n dz = 0.1 um\n dr = 0.2 um\n t_end = 1 fs\n}\n"
@@ -726,7 +726,7 @@ void rz_openpmd(Comm& comm) {
              " openpmd_precision = double\n}\n";
     }
     Config c = Config::from_deck(Deck::read(path));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
     Simulation sim(c, comm);
     sim.init();
     const double E0 = 1.3, B0 = -0.7;
@@ -857,7 +857,7 @@ void rz_absorber(Comm& comm) {
 // it stays within 30 % to 15 fs (1.18, 1.08-1.12 by the thread count) (both grow later: 2.1 and 2.4 times at 30 fs, plain 18; bench/noise_heating).
 double rz_axis_heating(Comm& comm, const char* gather) {
     if (comm.size > 1) return 0;
-    const char* path = "rz_test_axis.deck";
+    const std::string path = tmp_deck("rz_test_axis.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 4\n lambda0 = 0.8 um\n nz = 32\n nr = 40\n dz = 0.0125 um\n dr = 0.0425 um\n"
@@ -897,7 +897,7 @@ void rz_axis_instability(Comm& comm) {
 }
 
 void rz_thermal_modes(Comm& comm) {
-    const char* path = "rz_test_thermal.deck";
+    const std::string path = tmp_deck("rz_test_thermal.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 10\n lambda0 = 0.8 um\n nz = 64\n nr = 12\n dz = 0.05 um\n dr = 0.4 um\n"

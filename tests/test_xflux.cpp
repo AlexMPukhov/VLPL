@@ -18,7 +18,7 @@ struct Run {
 };
 
 Run run_deck(Comm& comm, const std::string& text, const std::vector<std::string>& ov) {
-    const char* path = "xflux_test_tmp.deck";
+    const std::string path = tmp_deck("xflux_test_tmp.deck");
     { std::ofstream f(path); f << text; }
     Deck dk = Deck::read(path);
     dk.override_from("output.every=1");
@@ -185,7 +185,7 @@ std::string fresnel_deck(double ang, char pol, double n, double dxum, const char
     std::snprintf(b, sizeof b,
         "grid {\n lambda0 = 0.8 um\n nx = %d\n ny = %d\n nz = 4\n dx = %.10g um\n dy = %.10g um\n dz = 0.1 um\n"
         " boundary_x = absorbing\n t_end = %g fs\n}\n"
-        "numerics {\n solver = %s\n}\n"
+        "numerics {\n solver = %s\n shape = 1\n}\n"
         "laser {\n a0 = 0.001\n polarization = %c\n duration = 12 fs\n delay = 24 fs\n waist = 0 um\n tfsf_x = %g um\n angle = %g deg\n}\n"
         "species electrons {\n charge = -1\n mass = 1\n density = %g\n xmin = %g um\n xmax = %g um\n ppc_x = 2\n}\n"
         "species ions {\n charge = 1\n mass = 1836\n mobile = false\n density = %g\n xmin = %g um\n xmax = %g um\n ppc_x = 2\n}\n"

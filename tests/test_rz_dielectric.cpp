@@ -163,13 +163,13 @@ void diel_identity(Comm& comm) {
 //     (a) rings (the gaps filled), (b) no metal, (c) the block metal: four ridges depending on phi with z faces (the lines on
 //     the angles).
 void diel_plasma(Comm& comm, int variant) {
-    const char* path = "rz_diel_test_tmp.deck";
+    const std::string path = tmp_deck("rz_diel_test_tmp.deck");
     const char* metal[3] = {"rings {\n r_in = 0.48 um\n r_out = 0.9 um\n period = 1 um\n gap = 0.5 um\n z_start = 0.3 um\n z_end = 1.9 um\n}\n",
                             "",
                             "metal {\n function = r > 0.48 um && r < 0.9 um && abs(phi - pi/2 * floor((phi + pi/4) / (pi/2))) < 0.5 && "
                             "(z - 1 um * floor(z / (1 um))) < 0.5 um\n}\n"};
     const char* name[3] = {"rings", "no metal", "metal ridges (phi)"};
-    if (comm.rank == 0) {
+    {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 50\n nr = 24\n dz = 0.04 um\n dr = 0.06 um\n"
              " t_end = 30 fs\n}\nnumerics {\n solver = rip_cc\n pusher = boris\n}\n"
@@ -207,15 +207,15 @@ void diel_plasma(Comm& comm, int variant) {
         check("rz dielectric: dielectric blocks with iRIP rejected", rejected, "");
     }
     comm.barrier();
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 // D5. Moving window (a small DWA: metal wall 20 um, eps = 3.8 lining from 12 um, a rigid bunch at gamma = 1000 with its
 //     self-field entering the lining): the Gauss law div D = rho at round-off over 3000 steps (the entering column and the
 //     front layer keep it, decision 100), and the field energy in the window settles (no growth at the moving front edge:
 //     without the front layer the grid-scale branch of eps = 3.8 grows there).
 void diel_window(Comm& comm) {
-    const char* path = "rz_diel_win_tmp.deck";
-    if (comm.rank == 0) {
+    const std::string path = tmp_deck("rz_diel_win_tmp.deck");
+    {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 1\n lambda0 = 100 um\n nz = 600\n nr = 40\n dz = 0.4 um\n dr = 0.5 um\n"
              " boundary_z = open\n t_end = 4 ps\n}\nnumerics {\n solver = rip_cc\n pusher = boris\n}\n"
@@ -249,15 +249,15 @@ void diel_window(Comm& comm) {
           fmt("max Gauss %.1e of max rho", gmax / rmax) + fmt(", W(3000) / W(1500) = %.4f", w2 / w1) +
               fmt(", front-layer warnings %.0f", double(sim.front_layer_warnings)));
     comm.barrier();
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 // D6. The warning of decision 100 (Alexander, 2026-11-13): with dielectric blocks in a moving window, charged particles in the
 //     32-cell front absorbing layer are reported. (a) a bunch loaded inside the layer: warned at the start; (b) a window at
 //     v = 0.9 c that a bunch at c catches up: warned once when it enters (then rate-limited, at most every 2000 steps).
 void diel_window_warning(Comm& comm) {
-    const char* path = "rz_diel_warn_tmp.deck";
+    const std::string path = tmp_deck("rz_diel_warn_tmp.deck");
     auto run = [&](const std::string& vel, double z0, double t_ps) {   // z0 in um
-        if (comm.rank == 0) {
+        {
             std::ofstream f(path);
             f << "grid {\n geometry = rz\n modes = 1\n lambda0 = 100 um\n nz = 600\n nr = 40\n dz = 0.4 um\n dr = 0.5 um\n"
                  " boundary_z = open\n t_end = " << t_ps << " ps\n}\nnumerics {\n solver = rip_cc\n pusher = boris\n}\n"
@@ -275,7 +275,7 @@ void diel_window_warning(Comm& comm) {
         const long w0 = sim.front_layer_warnings;
         while (!sim.finished()) sim.step();
         comm.barrier();
-        if (comm.rank == 0) std::remove(path);
+        std::remove(path.c_str());
         return std::make_pair(w0, sim.front_layer_warnings);
     };
     const auto a = run("1", 234, 0.1);           // the layer: z > 0.24 mm - 32 x 0.4 um = 0.2272 mm
@@ -403,9 +403,9 @@ void diel_grin(Comm& comm) {
 // D9. Moving window: the lining of D5 as a function of (z, r) (sampled only in the columns a shift brings in) = the rectangle
 //     block: the diagnostics (energies, Gauss law) of 1500 steps equal to round-off.
 void diel_function_window(Comm& comm) {
-    const char* path = "rz_diel_fwin_tmp.deck";
+    const std::string path = tmp_deck("rz_diel_fwin_tmp.deck");
     auto run = [&](const std::string& lining) {
-        if (comm.rank == 0) {
+        {
             std::ofstream f(path);
             f << "grid {\n geometry = rz\n modes = 1\n lambda0 = 100 um\n nz = 600\n nr = 40\n dz = 0.4 um\n dr = 0.5 um\n"
                  " boundary_z = open\n t_end = 2 ps\n}\nnumerics {\n solver = rip_cc\n pusher = boris\n}\n"
@@ -431,7 +431,7 @@ void diel_function_window(Comm& comm) {
             }
         }
         comm.barrier();
-        if (comm.rank == 0) std::remove(path);
+        std::remove(path.c_str());
         return out;
     };
     const auto a = run("dielectric layer {\n r_in = 12 um\n r_out = 30 um\n z_start = 0.2 mm\n z_end = 10 mm\n eps = 3.8\n}\n");

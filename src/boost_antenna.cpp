@@ -324,7 +324,9 @@ namespace {
 class AntennaOp : public Operator {
 public:
     const char* name() const override { return "boost_antenna"; }
-    Stage stage() const override { return Stage::Push; }      // after the deposit and its guard sums and filter
+    // Added before the field step: after the deposit, its guard sums and filter, also when ionization or QED split the push from the
+    // deposit (stage MoveDeposit). In stage Push the filter then smoothed the antenna current too (decision 149)
+    Stage stage() const override { return Stage::Fields; }
     void apply(Simulation& s) override {
         BoostAntenna& A = *s.antenna;
         sync(A, s);

@@ -179,9 +179,13 @@ lab_diagnostics {
 ## Tests
 - Fast (tests/test_boost.cpp, `build/tests test_boost`): see the numbers in decision 87.
   Resolution: the plasma streams into the laser, so the boosted run needs about (1 + beta) times finer cells than a lab run
-  for the same ponderomotive drive (lambda/16, gamma 2: wake 15-21 % too strong; lambda/32: 0.5-1.9 %).
+  for the same ponderomotive drive (lambda/16, gamma 2: wake 15-21 % too strong; lambda/32: 3-5 %, lambda/48 in RZ 4 %).
+  In RZ iRIP two more parts add to it: the radial cells (dr 0.4 -> 0.2 um: 5.5 -> 4.2 % at lambda/32) and the dispersion of oblique waves of
+  the box closure (closure = o5: 2.3 %); a boosted run needs finer dr than the lab run too, because the angles are gamma (1 + beta) times
+  larger. With closure = o5 and dr = 0.2 um the boosted wake is within 1 % of the RIP-CC lab wake from lambda/16 on (decision 151); it is the default of boosted RZ iRIP runs (decision 152; `closure = box` for the old behaviour).
   - B1: vacuum laser, the lab snapshot against the lab run on the same lab grid and against the paraxial beam (2D RIP-CC, RZ iRIP).
-  - B2: wake (a0 = 1, 0.005 n_c, lambda/32), 2D and RZ, on-axis Ez and laser peak against the lab run; Gauss law.
+  - B2: wake (a0 = 1, 0.005 n_c, lambda/32), 2D and RZ, amplitude of the on-axis Ez and laser peak against the lab run;
+    RZ: the excess at lambda/32 less than half of that at lambda/16; Gauss law.
   - B10 (decision 118): loading checks of a boosted beam: error at n = 0.765 planes (gamma 5), warning and charge off > 1 % at
     n = 5.4 (gamma 2, ppc_x 2), silent and within 1 % at n = 75 (ppc_x 28).
   - B3: Gauss law with plasma streaming through the window (2D RIP-CC cold, 2D iRIP hot, 3D RIP-CC cold); a ballistic beam

@@ -352,10 +352,10 @@ void p_orientation() {
 }
 
 // ---------------------------------------------------------------- P5 cascade energy balance, P6 order, P7 decks
-Config deck_config(const std::string& text, const char* path) {
-    if (FILE* f = std::fopen(path, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+Config deck_config(const std::string& text, const std::string& path) {
+    if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     Deck dk = Deck::read(path);
-    std::remove(path);
+    std::remove(path.c_str());
     return Config::from_deck(dk);
 }
 int idx(Simulation& s, const char* name) {
@@ -386,7 +386,7 @@ void set_b(Simulation& s, bool rz, double B0) {
 void p_cascade(Comm& comm) {
     const double B0 = 20 / (2000 * qed_hw(LAM));
     for (int rz = 0; rz < 2; ++rz) {
-        Config c = deck_config(cascade_deck(rz), "pairs_tmp.deck");
+        Config c = deck_config(cascade_deck(rz), tmp_deck("pairs_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         set_b(s, rz, B0);
@@ -423,7 +423,7 @@ void p_cascade(Comm& comm) {
     // P6: the same run with the beam in reverse order: identical (sorted) positron momenta and spins
     std::vector<double> g[2];
     for (int rev = 0; rev < 2; ++rev) {
-        Config c = deck_config(cascade_deck(false, " spin_state = pure\n"), "pairs_tmp.deck");
+        Config c = deck_config(cascade_deck(false, " spin_state = pure\n"), tmp_deck("pairs_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         set_b(s, false, B0);
@@ -451,7 +451,7 @@ void p_cascade(Comm& comm) {
 struct CascadeRun { double bal, pairs, erad, edec, over1, npos; };
 CascadeRun run_cascade(Comm& comm, bool rz, const std::string& cells, const std::string& numerics, int nsteps) {
     const double B0 = 20 / (2000 * qed_hw(LAM));
-    Config c = deck_config(cascade_deck(rz, "", cells, numerics), "pairs_tmp.deck");
+    Config c = deck_config(cascade_deck(rz, "", cells, numerics), tmp_deck("pairs_tmp.deck"));
     Simulation s(c, comm);
     s.init();
     set_b(s, rz, B0);
@@ -527,7 +527,7 @@ void p_deck() {
         const std::string d = "grid {\n lambda0 = 0.8 um\n nx = 8\n ny = 4\n nz = 4\n dx = 0.02 um\n dy = 0.04 um\n dz = 0.04 um\n t_end = 1 fs\n}\n"
                               "species e {\n charge = -1\n mass = 1\n density = 1e-6\n}\nspecies ph {\n kind = photon\n}\n" + species + qed +
                               "output {\n dir = pairs_tmp_out\n}\n";
-        try { deck_config(d, "pairs_tmp.deck"); } catch (const std::exception&) { return true; }
+        try { deck_config(d, tmp_deck("pairs_tmp.deck")); } catch (const std::exception&) { return true; }
         return false;
     };
     const std::string pp = "species p {\n charge = 1\n mass = 1\n density = 0\n}\n";
@@ -550,7 +550,7 @@ void p_unpolarized(Comm& comm) {
     const double B0 = 20 / (2000 * qed_hw(LAM));
     double yield[2] = {0, 0}, xmax = 0, bal = 0;
     for (int up = 0; up < 2; ++up) {
-        Config c = deck_config(cascade_deck(false, up ? " photon_polarization = false\n" : ""), "pairs_tmp.deck");
+        Config c = deck_config(cascade_deck(false, up ? " photon_polarization = false\n" : ""), tmp_deck("pairs_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         set_b(s, false, B0);
@@ -598,7 +598,7 @@ void p_pair_radiation(Comm& comm) {
     size_t added[3] = {0, 0, 0}, warned[3] = {0, 0, 0};
     for (int r = 0; r < 3; ++r) {
         const std::string d = r == 0 ? cascade_deck(false) : only_e(cascade_deck(false, r == 2 ? " pair_radiation = false\n" : ""));
-        Config c = deck_config(d, "pairs_tmp.deck");
+        Config c = deck_config(d, tmp_deck("pairs_tmp.deck"));
         added[r] = c.qed.pair_added.size();
         for (const auto& w : qed_deck_warnings(c)) warned[r] += w.second.find("pair_radiation = false") != std::string::npos;
         Simulation s(c, comm);
@@ -627,7 +627,7 @@ void p_pair_radiation(Comm& comm) {
     // deck checks
     auto warns = [](const std::string& deck) {
         std::vector<std::string> m;
-        for (const auto& w : qed_deck_warnings(deck_config(deck, "pairs_tmp.deck"))) m.push_back(w.second);
+        for (const auto& w : qed_deck_warnings(deck_config(deck, tmp_deck("pairs_tmp.deck")))) m.push_back(w.second);
         return m;
     };
     auto has = [](const std::vector<std::string>& m, const char* s) {
@@ -636,7 +636,7 @@ void p_pair_radiation(Comm& comm) {
     };
     const std::string base = cascade_deck(false);
     bool rejected = false;
-    try { deck_config(cascade_deck(false, " pair_radiation = false\n"), "pairs_tmp.deck"); } catch (const std::exception&) { rejected = true; }
+    try { deck_config(cascade_deck(false, " pair_radiation = false\n"), tmp_deck("pairs_tmp.deck")); } catch (const std::exception&) { rejected = true; }
     std::string extra_ph = base, lepton = base, nopairs = base;
     extra_ph.replace(extra_ph.find("species ph {"), 0, "species ph2 {\n kind = photon\n}\n");
     lepton.replace(lepton.find(" species = e pe pp\n"), 19, " species = pe pp\n");

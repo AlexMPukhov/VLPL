@@ -1130,6 +1130,7 @@ Accepted by Alexander on 2026-10-26 (merge of the architecture spec, PR #1).
       N/(1 + beta) steps (N cells per wavelength), against N in the lab: the quiver motion, and with it the ponderomotive drive,
       is time-resolved (1 + beta) times worse. a0 = 1 wake, 0.005 n_c, gamma = 2: at lambda/16 the boosted wake was 15 % (2D)
       and 21 % (RZ) above the lab run's (which hardly changes with dx: 0.0150 -> 0.0148), at lambda/32 1.9 % and 0.5 %
+      (peaks; corrected in decision 151: the amplitude of the whole wave is 3.2 % (2D) and 4.6 - 5.5 % (RZ) too high)
       (scan in RZ at lambda/16: 6 %, 8.6 %, 21 % at gamma 1.05, 1.3, 2). Rule (provisional): dx_lab <= lambda/(16 (1 + beta))
       for the same drive accuracy as a lab run at lambda/16; the speed-up quoted at equal accuracy (summary of the PR).
     - Tests (tests/test_boost.cpp): vacuum laser (4 cycles, waist 5 um, focus 20 um, gamma 2) boosted vs lab run 1.25e-2 (2D
@@ -2425,3 +2426,285 @@ Accepted by Alexander on 2026-10-26 (merge of the architecture spec, PR #1).
     - Alexander (2026-12-04): the limits of stage 1 (Cartesian only, Z fixed per marker) are technical and are to be lifted
       later. Not yet: RZ, EOS, heat conduction, viscosity, motional field v x B in the Drude response, advecting P,
       particles -> markers, restarts, window, GPU marker loops.
+133. **Order-independent deposits: the same bits with any number of threads** (2026-12-06, branch hybrid-foil).
+    - Why: the implicit mover added the current of every particle (on every nonlinear iteration) and the wp^2 of the
+      preconditioner into the grid with atomic double additions, the charge deposit (rho: Gauss diagnostic, openPMD, window)
+      too, and par_sum combined the per-thread sums of the OpenMP reduction in the order the threads finished. Floating-point
+      addition depends on the order: the sums differed in the last bit from run to run, and a chaotic plasma grew this to a
+      visible scatter between identical runs. With 1 thread the runs were bit-identical.
+    - Fix: src/fixed_sum.hpp. A deposit adds round(v 2^s) as a 128-bit integer (two 64-bit words, two 64-bit atomics, the
+      carry from the old low word: exact in any order); s from a bound on the sums (particle count x largest contribution:
+      the round-off of an addend is ~1e-30 of a single particle's contribution). The conversion back to double is a pure
+      function of the integer sum. Used by the implicit mover (current, wp^2) and deposit_rho. par_sum (CPU) sums fixed
+      blocks of 2048 terms in block order.
+    - Why 128 bits: a 64-bit fixed point (decision 26, the GPU box deposit) rounds each addend relative to the heaviest
+      content of the rank; with macro-particle weights 1e3 - 1e6 apart (solid foil and corona) the light cells would keep only
+      1e-10 ... 1e-7 relative accuracy, too coarse for the mover tolerance 1e-12. Private copies per thread reproduce only at
+      a fixed thread count and cost one grid per thread.
+    - Test M8 (test_mover): the adder against a compensated long double sum, two orders the same bits, +v -v = 0; the implicit
+      mover in 2D and 3D, 1 thread vs all threads: fields, particles and rho the same bits.
+    - Not yet (still atomic double): the explicit mover's strays (particles that left their tile; the tiles themselves add
+      plainly in a fixed order), the RZ implicit mover and RZ deposits, the beam / QED diagnostics. GPU: the same integer sums,
+      but rip_reduce combines its block partials in a fixed order that differs from the CPU blocks (GPU and CPU agree to
+      round-off, not bit for bit).
+134. **One-loop corrections: the field-dependent anomalous moment a(chi_e) and the vacuum birefringence** (2026-12-06, branch
+     qed-amm-birefringence; docs/specs/qed.md "One-loop corrections"; tests Q12 - Q17 in tests/test_qed.cpp). Doing both was
+     accepted on 2026-12-06 (Alexander: "Yes, both", after the EPOCH spin preprint of Chen, Gorlova, Ridgers, arXiv:2612.03815,
+     Eqs. 6 and 36). Both keys off by default (qed.anomalous_moment = constant, qed.birefringence = false): accepted on
+     2026-12-06 (Alexander: "Yes, off by default"). The other physics choices below are proposals.
+    - Why: the emission rate (decision 93) and the pair rate (decision 96) are the imaginary parts of the one-loop lepton
+      self-energy and photon polarization operator; their real parts were missing: the precession with a(chi_e) instead of
+      a0 (a(1) = 0.487 a0) and the phase between the photon's two linear eigenmodes (decision 96: "not included").
+    - a(chi_e) = (alpha / chi) int_0^1 l Gi(z) / sqrt(z) dl, z = (l / (chi (1 - l)))^(2/3) (Ritus; Baier, Katkov, Strakhovenko):
+      derived here from the Ai part (= the code's spin term C0 Gs of the emission rate) by Ai -> Gi; Schwinger limit, chi^(-2/3)
+      asymptote 0.5191 and the values checked against mpmath (not copied from the preprint; a(1) / a0 = 0.48719 agrees).
+      `qed.anomalous_moment = field_dependent` multiplies the species' spin_anomaly by a(chi_e) / (alpha / 2 pi) in T-BMT, with
+      chi_e from the same fields and momentum, for the species of qed.species with spin. Default constant (accepted on 2026-12-06; published
+      results unchanged); it is of the same order as the spin-dependent emission and belongs on whenever spin_flip is.
+    - Birefringence: phi = alpha G(chi_gamma) dt / (2 hw omega), G = 2 int_0^1 Gi'(z) / z dx, z = (chi x (1 - x))^(-2/3)
+      (Narozhny; Ritus; King and Elkina; Bragin et al.); weak field -chi^2 / (15 pi) (Euler-Heisenberg, Adler's 7/4), strong
+      field 0.08767 chi^(2/3), sign change at chi_gamma = 11.4592; checked by the optical theorem (Im part = -(2 / (sqrt3 pi)) T3)
+      and by Kramers-Kronig in omega against the code's own pair table. It rotates the Stokes vector about xi3:
+      xi1 <- c xi1 + s xi2, xi2 <- c xi2 - s xi1 (xi2 the helicity, e1 the E + n x B mode, exp(-i omega t)); the preprint's
+      Eq. 36 is the same map in its basis (B^ = -e2, their xi1 / xi3 swapped). `qed.birefringence = true`; default false
+      (accepted on 2026-12-06). Without pairs a pure phase (no random numbers, energy and direction unchanged); with pairs per sub-step together
+      with the selection (both diagonal in e1, e2: they commute), a decaying photon carries the phase to its sub-step; never
+      applied twice in a step.
+    - Tables: ln f(chi_e) on 601 points (1e-4 .. 1e6) and g = G (1 + chi^2)^(2/3) / chi^2 on 801 points (1e-4 .. 1e8), 1e-7
+      (f) and 5e-6 (g) between nodes, the limits outside; the Scorer function by the integral along t = s e^(i pi/6) (Gauss-Legendre) and the
+      asymptotic series beyond z = 20; built only when a deck asks (about 1 s).
+    - Works wherever the spin QED works: Cart3D, 2D, RZ, MPI, RIP-CC and iRIP, the boosted frame (chi and dt / omega are
+      invariant: the phase is the lab phase, Q16c).
+    - Not in this decision: linear Breit-Wheeler, Bethe-Heitler / bremsstrahlung, pair spin correlations, the tanh form of the
+      no-event update; the field dependence of the photon's dispersion (only the relative phase is kept; the common phase
+      and the group delay are dropped).
+135. **Particle species of any charge and mass, named particles, decay of unstable particles** (2026-12-06, branch
+     species-mass-lifetime; docs/specs/species.md; tests S1 - S5 in tests/test_species.cpp, tests/mpi.sh "unstable particles").
+    - Found: species blocks already took any charge and mass, and every mover (explicit CPU / GPU, implicit, RZ), the
+      plasma-frequency checks, the beam diagnostics and the openPMD records use q / m of the species. Only `bunch` and beam
+      files were limited to electrons and positrons.
+    - New: `species = <name>` (electron, positron, proton, antiproton, muon-, muon+, pion-, pion+; PDG 2024 masses and
+      lifetimes, src/particle_data.hpp) in species, bunch and file blocks; `lifetime` (proper, with its unit) for a general
+      species; `decay = true | false`. Bunches of any named particle (gamma = 1 + E / (m c^2), N = Q / (|q| e)); beam files of
+      any particle (charge and mass from the file; restart from the checkpoint). Key names kept the same for GEM-PIC-RZ,
+      QUARZ and GEM-PIC-3D: species, charge, mass, lifetime, decay.
+    - Decay: a macro-particle is removed with probability 1 - exp(-dt / (gamma tau)) per step, before the push; random
+      numbers by hash of (seed, step, species, particle id): independent of threads, ranks, GPUs and particle order; dt / gamma
+      is invariant, so the boosted frame needs nothing extra. No daughters (as asked).
+    - Decay on by default for the named unstable particles, with the switch decay = false: accepted on 2026-12-06 (Alexander:
+      "Yes, on by default").
+    - A removed particle's charge stays in E (Alexander, accepted on 2026-12-21, "accept all 4 choices") (charge at rest at the decay point, as metal.particles = absorb);
+      the Gauss residual of diag.txt includes it. Alternatives: keep the removed charge as a static background in rho, or create
+      the charged daughter. Small in wake runs (pion at gamma 1000 over 1 m: 1.3e-4 decay probability).
+136. **Decay products: pi -> mu nu and mu -> e nu nu, one product macro-particle per decayed macro-particle** (2026-12-06,
+     branch species-mass-lifetime; docs/specs/species.md "Decay products"; tests S6 - S9 in tests/test_species.cpp,
+     tests/mpi.sh "pi -> mu -> e"). Asked for by Alexander: "yes, add the correct pions decay with products. take care the
+     simulation stays numerically efficient and we don't breed too many macroparticles", then "yes, add the muon product too".
+    - pi+- -> mu+- nu_mu with branching 100 %; p* = 29.792 MeV/c, isotropic in the pion rest frame, boosted with the pion's
+      u^{n-1/2}. mu+- -> e+- nu nu with branching 100 %: Michel spectrum dN/dx = 2 x^2 (3 - 2x), E_max = 52.83 MeV, boosted
+      with the muon's u^{n-1/2}. Neutrinos not followed.
+    - No breeding: the decayed macro-particle becomes one product macro-particle of the same weight at the same position in
+      the species named by `decay_products` (scan + kernel on the device); the count never grows. Same charge at the same
+      place: the Gauss law holds to round-off. Products made in a step decay from the next step on.
+    - Spin: a muon species with spin gets the muon of a pion fully polarized along -q p* in the pion rest frame (helicity -1
+      for mu+), converted to VLPL's rest-frame spin by the spin 4-vector; named muons with spin precess with a_mu =
+      1.16592059e-3. The Michel direction then follows dN ~ x^2 [(3 - 2x) +- P cos(theta) (2x - 1)] (+ for mu+: the positron
+      along the spin, Garwin et al. 1957, PDG muon decay parameters with xi = 1); isotropic without spin.
+    - Accepted on 2026-12-06: the products of both decays as asked, and `decay_products = on` as the default for the whole VLPL
+      family (Alexander: "decay_products = on as the default for the whole VLPL family"); a working choice, `decay_products =
+      off` keeps the removal of decision 135. `decay_products = <species>` names a deck species with the product's charge
+      and mass. The proposal `auto` / `none` was dropped for the family's on / off.
+    - Product species of `on` (Claude's rule after GEM-PIC-RZ, reported to Alexander): `<name>_mu` for the pion species
+      `<name>`, `<name>_e` for the muon species `<name>`; used if the deck has it with the product's charge and mass, else
+      created empty after the deck species (first the muons of all pions, then the electrons of all muons: pi -> pi_mu ->
+      pi_mu_e). `product_lifetime` in the pion block sets the lifetime of a created muon species (family key, for tests).
+    - Family key names (Alexander, 2026-12-06, "suggest name: particle.charge and particle.mass"; muon_species.md):
+      `particle.charge` (one particle, in e) and `particle.mass` (units m_e, m_mu, m_pi, m_p, u, MeV/c^2, GeV/c^2, kg) are the
+      preferred names, also for a `bunch` of any particle; the older `charge` / `mass` of a species block stay valid (both
+      given: an error unless equal); short names mu-, mu+, pi-, pi+; `lifetime` replaces the PDG value of a named particle.
+      The differences from the family reference and their reasons: docs/specs/species.md, last section.
+137. **The binomial current filter with the implicit mover** (2026-12-11/12, branches implicit-filter, hybrid-filter-2b;
+     docs/specs/implicit_mover.md "Current filter"; tests M10 - M12 in tests/test_mover.cpp).
+    - The iterate of the solve is the filtered current T J_d that the field step sees; the particles feel T^t Et
+      (filter_binomial_adjoint, src/filter.cpp), so their work sum J_d . T^t Et equals the field work sum (T J_d) . Et and
+      W + K stays conserved to mover_tol; the Gauss law holds with the filtered charge T rho, as for the explicit filter.
+    - Only `filter = binomial` (the default) with the mover; local and projection refused; RZ refuses the filter.
+    - With hybrid markers the medium is filtered like the particles: the field step sees T u (u the medium current), the medium
+      equation T^t Et, the Gauss law T(-div P). A medium left unfiltered gains energy from the near-Nyquist field of the
+      polarization that stays where markers became particles, which filtered particles cannot screen.
+    - Tests: M10 transpose identity <= 2.1e-17 of |J|^2; M11 W + K to 2.0e-14 / 6.0e-15 / 4.7e-13 (2D periodic / 3D periodic /
+      2D open x), Gauss <= 1.2e-14; M12 Drude slab in a hot plasma: total energy to 2.5e-14 / 5.0e-13, Gauss <= 9.8e-15.
+
+138. **The motional term of the hybrid medium: the field pays the work of the medium force** (2026-12-13/15, branches
+     hybrid-motional, hybrid-doppler; docs/specs/hybrid.md "The motional term"; tests H7a-d, P7c, P7d; on by default since
+     decision 150).
+    - Without it the field never pays the work of the medium force on the moving markers and the total energy grows by that work.
+    - `hybrid.motional = true`: the Drude electrons feel E + V x B, and the medium charge -div P rides with the markers
+      (`motional_form = charge`: force rho E at the charges), so the field pays the force work and the Gauss law stays exact.
+      The adjoint of the (P . grad) E force (`dipole`) transports P as a density and damps the ambipolar field of an expanding
+      plasma (H7c); kept for comparison only.
+    - The markers carry the Drude current (`motional_current = markers`): with the current left on the grid a moving mirror
+      reflects without the Doppler factor (H7b: +3.6e-2 / -5.1e-2; with markers -1.4e-3 / -3.1e-3). The marker velocities are fitted
+      from 0 in every step; kept from step to step they grew (H7d).
+    - After a conversion of markers to particles the remaining markers take their density without the converted ones as the
+      reference of the adiabatic update (P7c), and the conversion threshold uses the full n_e, markers + PIC electrons
+      (`return_density_from = all`, P7d).
+139. **Impact ionization of the hybrid markers; three-body recombination; dense neutral matter as markers** (2026-12-17/18, branch
+     hybrid-ionization; docs/specs/hybrid.md; tests H8a-e, H9a-c, P8).
+    - `hybrid.ionization = true` (default false; needs `element`): Z of a marker rises by electron impact, with the RBEB
+      cross-sections of the PIC impact ionization (decision 94), thermal by its own electrons and by the colliding PIC electrons.
+      Average ion: Z = k + f is the mix of floor and ceil. Momentum kept when the marker mass w (M + Z) changes.
+    - `hybrid.recombination = true`: detailed balance with the same rates (Saha). Z never falls below its value at load, because
+      Saha has no pressure ionization (accepted on 2026-12-18).
+    - `switch_atoms`, `return_atoms`: markers also for neutral dense matter. No field ionization of markers: in a strong field a
+      marker becomes PIC particles and ADK takes over (accepted on 2026-12-21).
+140. **Several ion species as separate kinds of hybrid markers in one fluid** (2026-12-19, branch hybrid-multispecies;
+     docs/specs/hybrid.md "Several ion species"; tests H10a-c, P10).
+    - Block `hybrid` is kind 0, every `hybrid_ions <name>` one more kind: its own mass, element (ionization tables), Z,
+      density, temperatures, file species. A run with one kind is unchanged.
+    - Accepted on 2026-12-21: instant T_e and T_i equilibration of the kinds within a cell (`hybrid.equilibrate = true`), no
+      interspecies diffusion (one velocity field), Spitzer nu with Z_eff of the mixture, the conversion threshold on the total n_e.
+
+143. **Fast-electron transport in the hybrid markers; the Lee-More conductivity `lee_more`; validity diagnostics of the Drude
+     medium** (2026-12-20, branch fi-transport; docs/specs/fi_transport.md; tests FT1 - FT5).
+    - `hybrid.collision_frequency = lee_more` (src/lee_more.hpp): 1 / tau = min(nu_Braginskii(lnL) / D, v_e / r_a),
+      sigma = n e^2 tau A^alpha g_ee / m, nu = (1 / tau) / (A^alpha g_ee); non-degenerate: Braginskii's sigma with alpha_0(Z),
+      degenerate: the Fermi-surface sigma. The Lee-More logarithm unless `coulomb_log` is set. `spitzer` stays unchanged
+      (sigma = n e^2 tau_e / m, the existing decks): at Z = 1, non-degenerate, `lee_more` has 1.95 times its conductivity.
+    - hybrid.txt: max_vd_cs, max_vd_vte, max_hall and the fractions of marker ions above 1 (src/hybrid_regime.cpp); a warning
+      the first time each fraction is nonzero. No anomalous resistivity and no Hall term in the medium.
+    - Fix found by FT2: with hybrid.collisions on, the hybrid operator migrates the PIC particles before the marker step. Before,
+      the particles that the push took across a rank boundary or a periodic edge were in no owned cell until the Migrate stage and
+      skipped the collisions of that step (beam slowing 3.8 % too slow at nx = 32, 2.3 % at nx = 64). The Migrate stage then
+      finds nothing more to move.
+    - Choices (Alexander, accepted on 2026-12-21, "accept all 4 choices"): the electron-electron factor between the limits weighted by A^alpha; Braginskii's alpha_0
+      table linear in 1 / Z; ion screening in lnL with T_i of the marker; c_s = sqrt((Z T_e + 3 T_i) / M) for the threshold;
+      D, A^alpha tabulated in ln(T / T_F) on [0.0025, 3000].
+
+144. **iRIP with ranks along x and y: an all-to-all within each column of ranks along y before the y transform** (2026-12-20,
+     branch irip-xy; docs/specs/implicit_rip.md "MPI along y", src/ysplit.hpp). Alexander (2026-12-20): "iRIP can be easily
+     decomposed along one transverse (non-uniform) axis... the 2d decomposition will be enough", then "do that and check the
+     perfomance".
+    - No new solver: the z transform on the local planes, an all-to-all within the column (the ranks of one x slab) to
+      whole y lines split by blocks of qz, the y transform there; each rank then holds a block of modes for its x slab and
+      the partition solve of decision 39 runs per mode, its allgather within the row along x. With N_z < P_y (2D) the lines
+      are split by blocks of i and a second all-to-all gives blocks of qy. The dense CPML basis (decision 41) works on the
+      whole lines. Ranks along x only keep the old code path bit for bit (transforms in place, y then z).
+    - Why the y split pays: the x-solve gathers 10 numbers per mode from every rank of the row and every rank solves the
+      reduced system of all P_x - 1 interfaces for its modes, O(P_x) per mode. On epyc (64 cores) with 33.5 M cells it takes
+      1263 of 2000 ms of the field step at 64 x 1 and 5590 of 6459 at 128 x 1; the all-to-alls cost 5-12 % of the field
+      step. Best splits: cube 512 x 256 x 256 at 64 ranks 8 x 8, 1.9 times faster than 64 x 1 (6.0 at 128 ranks); the long
+      box 2048 x 128 x 128 1.09 (1.86). Up to 32 ranks x only is as fast or 5-11 % faster.
+    - Default kept: grid.mpi_y not given = ranks along x only (decision 39), so existing decks run as before; the README
+      recommends P_x <= ~32 with the rest along y. An automatic choice is a later option. z is not split (pencil transposes;
+      not needed for the 2D decomposition asked for).
+    - The projection current filter uses the same transforms and works with ranks along y too (before: the local filter
+      with a warning; this changes runs with ranks along y that asked for the projection, RIP-CC included).
+      numerics.free_space still needs ranks along x only and says so.
+
+145. **`numerics.medium_theta`: a theta-scheme for the linear medium on both sides of the coupling, against the stiff plasma
+     mode** (2026-12-20, branch stiff-medium; docs/specs/stiff_medium.md).
+    - Why: test S1 (magnetic diffusion in a uniform collisional plasma, c dt = lambda/20) showed the slow physics exact under
+      Crank-Nicolson (diffusion rate to 5e-8 of the continuous root at omega_p dt 99, nu dt 94), but the unresolved plasma
+      oscillation decays per step by ~2 nu / (omega_p^2 dt) instead of exp(-nu dt / 2): at 1e5 n_c, nu = 30 omega0 a period-2 dt
+      ringing of 10 % of the return current survives 1000 steps.
+    - First try, rejected by its own numbers: theta only on the current the field sees, J driven by the time-centred work field.
+      The coupling stays centred and the mode stays: |g| = 0.995 per step at omega_p dt = 99, theta = 1 (top session, analytically
+      for implicit damping only: |g|^2 = (1 + a^2/4) / (1 + b + a^2/4)).
+    - What: (u - J^n) / theta = dt (wp2 E^{n+theta} - w02 P^{n+1/2} - nu u), u = theta J^{n+1} + (1 - theta) J^n the current the
+      field sees (nu acts on u, i.e. theta-weighted). E^{n+theta}: x (Cart3D; z in RZ) 2 theta mu_t Ex - (2 theta - 1) Ex^n, exact
+      (Ex^n and Ex^{n+1} sit at the current); y, z (RZ r, phi) the same with Et the closure's work field (own current included)
+      and E^n at the current (i + 1/2) interpolated to fourth order from the nodes. Two discarded variants (S1, 2026-12-20):
+      E^{n+theta} = Et0 - theta dt u (Et0 without the own current) gave a 500 times too fast diffusion along x, the two-point
+      mean of E^n a rate error of (k h)^2 / 4; with the fourth-order E^n the error is second order in h (-4.8e-3, -1.2e-3 at
+      32, 64 cells per wavelength along the RIP axis x; 1.8e-5 along y). For omega_p dt >> 1, theta = 1: |g| ~ 1 / (omega_p dt).
+    - Energy: W + K + dissipated exact (2e-15 .. 4e-14 in L1 2D / 3D and RZ); the medium dissipates dt nu u^2 / wp2 +
+      (2 theta - 1) dt u (E^n - Et) + (theta - 1/2) (J^{n+1} - J^n)^2 / wp2 (with Et the field without the own current for y, z),
+      booked per cell (Medium::xq) and as heat of the hybrid markers.
+    - a0 = 10 by default: Alexander, accepted on 2026-12-21, "set 10" (it was 1 as proposed). A density step 10 n_c -> 1e5 n_c (S2, nu = 0) absorbs 1 - R = 9.6e-2 of a laser pulse with a0 = 1,
+      2.0e-2 with a0 = 3, 2.0e-3 with a0 = 10 (CN 4e-12, theta = 1 0.18): the default a0 = 1 over-damps the resolved
+      skin layer; a0 = 10 still gives theta = 0.995 at omega_p dt = 99 (0.95 at 31, 0.75 at 10), and S1 with a0 = 10 shows the ringing
+      gone as well (3e-10 of J at 1e5 n_c, 3e-8 by step 100 at 1e3 n_c; rates as with a0 = 1).
+    - theta: a number in [0.5, 1] or `auto`, per cell 1/2 + 1/2 r / (1 + r), r = (omega_p dt / a0)^2 (numerics.medium_theta_a0,
+      default 10, accepted on 2026-12-21). Default 0.5: every existing result unchanged bit for bit (Crank-Nicolson keeps its own arithmetic).
+      auto is opt-in: it changes every cell with a medium (with a0 = 10: theta 0.5005 at omega_p dt = 0.3, 0.505 at 1).
+    - One value for all media and the hybrid markers (one Medium object), hence a numerics key. Not yet with model = bound,
+      hybrid.motional, or the filtered medium (decision 137): refused with a message.
+
+146. **Four errors with ranks along y (or any split), corrected** (2026-12-22, branch xy-fixes). Alexander (2026-12-22): "fix all
+     bugs in xy decomposition version". Found by running every option of iRIP on x-y rank grids against one rank.
+    - y periodic with CPML in z, ranks along y: the eigenvalues of the periodic axis were tabulated for the local instead of the
+      global number of y cells; the run blew up (energies 1e73) or crashed. All tests had CPML on both axes. Now 1.5e-14.
+    - A linear medium in a moving window: the charge -div P of the entering column took P(j - 1), P(k - 1) from guard cells last
+      filled at an output step. Gauss law 5e-4 .. 1.6e-3 with ranks along y; with periodic y, z on one rank too (0.36). Now 9e-15.
+    - Collisions of particles with hybrid markers: the random numbers of a cell went through the particles in storage order,
+      which depends on the ranks (also along x only): energies differed by 3e-5 .. 4e-4 between rank grids. Now in the order of
+      the particle ids, as the binary collisions (decision 94): 0 in diag.txt, 1.2e-12 in hybrid.txt. The conversion of markers
+      to particles takes its random numbers from the marker's id, not from the bits of its position. This changes the random
+      numbers of hybrid runs with collisions or return_density, not their statistics.
+    - GPU, several ranks (also with ranks along x only): the push overlapped with the guard exchanges (decision 92) left out the
+      last corrections of the current: none in the y, z CPML with grid.absorber_particles = remove, no mean current of a
+      periodic beam or with slice_neutral. Field energy on 2 GPU ranks against 1: `remove` in a moving window -0.5 %, a periodic
+      beam +16 %, slice_neutral 4.4 times (RIP-CC), iRIP 2.6 instead of 7e-8. Older than the split along y (main 914fb64 gives
+      the same): earlier runs on several GPUs with one of these settings are suspect, unless with VLPL_OVERLAP = 0 or
+      numerics.beam_split (no overlap there). The overlap is off for the three settings now: 2 GPU ranks (RTX 5090)
+      = 1 rank to the printed digits (iRIP with slice_neutral 2e-12).
+    - tests/mpi_grid.sh: one case per option, each table compared column by column relative to the column's own maximum;
+      tests/mpi.sh runs three of its cases.
+
+147. **iRIP with ranks along x, y and z** (2026-12-22, branch irip-xyz; docs/specs/implicit_rip.md "MPI along y and z"). Alexander
+     (2026-12-22): "if successful, implement full xyz 3D domain decomposition". A second all-to-all each way (pencils) among the
+     ranks of an x slab; default unchanged (y, z split only if grid.mpi_y, grid.mpi_z are given; ranks along x and y only: the
+     operations of decision 144). The projection filter and numerics.free_space work on every rank grid.
+
+148. **Safe defaults, warnings, energy balance** (2026-12-22, branch safe-defaults; docs/specs/safety.md). Alexander (2026-12-22):
+     "please, make audit of all default options in VLPL", then "Yes, make the branch". Reason: a run with fluid markers gained
+     energy because the option that conserves it was off by default, and nothing said so. Defaults: numerics.shape 2 (1);
+     one filter pass with boost (0); ppc_theta 2 (2 modes - 1), at least 4 (4); hybrid.collision_frequency spitzer with
+     plasma_state (0). Required: laser.polarization in cartesian2d; element or mass in hybrid, hybrid_ions. Warnings and the
+     energy balance: src/safety.cpp. bench/ decks that relied on shape 1 say so now.
+
+149. **The laser antenna of a boosted run was filtered with ionization or QED** (2026-12-22, branch safe-defaults; found when
+     decision 148 made one filter pass the default with boost). The antenna current is added after the current filter (decision 89).
+     With field ionization or QED the deposit is a later stage than the push (decision 15), and the antenna (stage Push) came before
+     it: its current was filtered, its charge not. Boosted runs with laser.injection = antenna, ionization or qed, and
+     filter_passes = N had a laser weaker by cos^2(k dx / 2) per pass (amplitude; 19 cells per wavelength: energy -5.5 % / -10.7 %
+     with 1 / 2 passes, measured) and a Gauss-law error at the antenna. Now in stage Fields before the field step. Test A3 (test_boost_antenna).
+
+150. **hybrid.motional is on by default** (2026-12-22, branch safe-defaults): without it the total energy grows by the work of the
+     medium force. Off with a warning for the filtered implicit mover and numerics.medium_theta, where it is not implemented.
+     Error found by the tests when the default was changed: the charge form shared the force on a medium charge to its two Jx nodes
+     only. At a tilted surface an edge charge (from P_y) has no markers there and its force was lost: test H4 (p-polarized, 15.9 deg
+     facets) momentum error +25 % in y, -7.6 % in x. Now shared over all current nodes around the charge: +4.7 % / +1.0 %, identical to
+     motional = false. Runs with motional = true before 2026-12-22 have this error at tilted or rippled surfaces.
+
+151. **The wake of boosted runs is about 5 % too strong at lambda/32, not 0.5 %** (2026-12-22, branch safe-defaults; correction of
+     decision 87). Test B2 compared the highest points of the on-axis Ez. With shape 1 and no filter the axis noise of the lab run
+     raised its highest point by about 5 % and hid the excess. The test now compares the amplitude of the whole wave (least squares).
+     RZ, gamma 2, a0 = 1, 0.005 n_c, lambda/32: old defaults +4.6 %, shape 1 with one filter pass +5.0 %, shape 2 +5.1 %, new defaults
+     (shape 2, filter only in the boosted run) +5.5 %; four times more particles +4.4 % (new defaults), +5.0 % (shape 2, no filter): not
+     noise, not the filter, not the shape. New defaults at lambda/16, 24, 32, 48: 13.7, 7.5, 5.5, 4.0 %, falling as
+     3 % + 2.7 % (32 dx / lambda)^2 with dr = 0.4 um. Not only the time resolution of the quiver motion (decision 87); two parts were
+     separated afterwards (same case). (a) The radial cells: dr 0.4 -> 0.2 um gives 7.5 -> 6.3 % at lambda/24 and 5.5 -> 4.2 % at
+     lambda/32; dr 0.1 um 5.9 % at lambda/24. (b) The dispersion error of oblique waves of the box closure of iRIP: the angles are
+     gamma (1 + beta) = 3.73 times larger in the boosted frame. With closure = o5 (dr 0.4 um) 3.9, 2.6, 2.3, 2.1 % at lambda/16, 24, 32, 48.
+     Vacuum laser (waist 4 um, amplitude near the axis against the paraxial beam; the exact solution differs by -0.06 % lab, -0.19 % boosted),
+     lab / boosted: box closure +2.9 / +9.4 % at lambda/16, +0.6 / +2.8 % at lambda/32, +0.1 / +1.7 % at lambda/48, independent of dr
+     (0.4 to 0.1 um); o5 -1.6 / +0.15 %, -0.8 / +0.04 %, -0.6 / +0.09 %. o5 stays an option: it does not conserve the energy exactly.
+     o5 with finer dr (2026-12-23), amplitude of the whole wave against the lab run of RIP-CC (lambda/32, dr 0.2 um), lab / boosted:
+     box closure, dr 0.2 um: +5.8 / +19 % at lambda/16, +2.7 / +9.1 % at 24, +1.6 / +5.8 % at 32, +0.9 / +3.6 % at 48;
+     o5, dr 0.2 um: -2.9 / +0.2 %, -1.4 / +0.5 %, -0.8 / +0.8 %, -0.3 / +1.0 %; dr 0.1 um: -1.3 / +0.5 % at 24, -0.7 / +0.8 % at 32;
+     four times more particles change it by 0.3 % (24). So the lower lab wake with o5 is the better one (the box closure is too high), the
+     lab runs of both closures converge to the RIP-CC wake, and the boosted wake with o5 is right to 1 % from lambda/16 on. Boosted
+     against lab with o5: 3.2, 1.9, 1.6, 1.3 % at lambda/16, 24, 32, 48, mostly the error of the lab run; about 1 % is open. 2D: +3.2 %.
+152. **closure = o5 is the default of boosted RZ iRIP runs** (2026-12-23, branch boost-o5-default; accepted by Alexander on 2026-12-23,
+     with the condition that o5 must not destroy other useful properties of iRIP). Everywhere else the box closure stays the default;
+     `numerics.closure` in the deck always wins. Wake of decision 151 (RZ, dr = 0.2 um times the beam scale), boosted against the lab run of the same
+     closure, box / o5: gamma 3 (waist 6.2 um) lambda/24 +3.2 / -0.9 %; gamma 5 (waist 10.6 um) lambda/24 +3.5 / +1.3 %, lambda/16 +8.9 / +5.1 %.
+     Why not for all iRIP runs: a warm plasma heats faster with the explicit mover (periodic 2D, 400 fs, total energy, box / o5:
+     1 n_c, 1 keV, 25 nm cells +8.8 / +11.5 %; 0.1 n_c, dy = dx / 4 +0.8 / +1.8 %), the CPML reflects about 60 times more (decision 75),
+     and media, metal, hybrid markers and the implicit mover need the box closure (their exact energy balance). In vacuum o5
+     conserves E_perp^2 + B_perp^2 + c (Ex^2 + Bx^2) per mode exactly (c its closure factor), not the plain energy.
+     Tests: tests/test_safety.cpp D5; test_boost_antenna (lab run with o5 too: with the box closure it is 9 % off the paraxial beam);
+     test_boost B2 (gamma 2, dr 0.4 um): the default against an independent lab run of RIP-CC at lambda/32, wake amplitude +0.5 % at
+     lambda/16, +1.0 % at lambda/32 (limit 3 %); the box closure on both sides keeps its resolution check (13.7 -> 5.5 %).

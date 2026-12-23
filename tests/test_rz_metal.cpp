@@ -199,7 +199,7 @@ void metal_cavity(Comm& comm) {
 // M3. Deck path: hot electrons and ions in a periodic tube with rings (modes 2, RIP-CC, shape 1 and 2): the Gauss law at
 //     every node off the metal surface and div B stay at round-off while the rings absorb particles; nothing deep in metal.
 void metal_plasma(Comm& comm) {
-    const char* path = "rz_metal_test_tmp.deck";
+    const std::string path = tmp_deck("rz_metal_test_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 50\n nr = 24\n dz = 0.04 um\n dr = 0.06 um\n"
@@ -263,14 +263,14 @@ void metal_plasma(Comm& comm) {
         rejected = !(ci.media.size() == 1 && ci.media[0].name == "rings" && !ci.rings.on);
     } catch (const std::exception& e) { rejected = true; why = e.what(); }
     check("rz metal: rings with iRIP become a Drude medium (decision 124)", !rejected, why);
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 
 // M4. Self-field in RZ: a proton beam at gamma = 10 (Gaussian, open z, moving window off): the Gauss law right after the
 //     init at round-off (without self_field it is -rho); B = beta x E; then 200 steps in vacuum: the Gauss drift stays at
 //     round-off and the field energy constant to 5e-3 (measured -1.9e-3: the discrete steady state of RIP-CC differs slightly from the Gauss-law field, a weak transient); W_kin unchanged to 1e-9.
 void self_field(Comm& comm) {
-    const char* path = "rz_self_test_tmp.deck";
+    const std::string path = tmp_deck("rz_self_test_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 200\n nr = 32\n dz = 0.04 um\n dr = 0.06 um\n"
@@ -307,14 +307,14 @@ void self_field(Comm& comm) {
           g0 < 1e-12 * rmax && gd < 1e-12 * rmax && std::abs(wf1 / wf0 - 1) < 5e-3 && std::abs(k1 / k0 - 1) < 1e-6,
           fmt("init residual %.1e", g0 / rmax) + fmt(" of max rho, drift %.1e", gd / rmax) + fmt(", W(T)/W(0) - 1 = %.1e", wf1 / wf0 - 1) +
               fmt(", W_kin change %.1e", k1 / k0 - 1));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 // M5. Start-up in a moving window at large gamma (decision 95): an electron beam alone at u = 1e4 in RZ, 12 dz behind the
 //     right edge, the window moving from t = 0: max|dGauss| over 12 shifts at round-off (before: the zigzag field tail
 //     of the boosted Poisson operator per radial eigenmode reached the right edge and was cut by the first shift). iRZ keeps
 //     the unclamped field (decision 99, explicit RIP-CC only) and the Gauss law too: 1.9e-14.
 void self_field_window(Comm& comm, const char* solver) {
-    const char* path = "rz_self_window_tmp.deck";
+    const std::string path = tmp_deck("rz_self_window_tmp.deck");
     {
         std::ofstream f(path);
         f << R"(grid {
@@ -375,7 +375,7 @@ output {
 //     the discrete field tail ahead of the beam at the right edge (docs/specs/beam_self_field.md): RIP-CC 3.7e-12 of max
 //     rho with the beam 9 um from the edge (5.6e-10 at 5 um), iRIP 1e-13.
 void injected(Comm& comm, const char* solver) {
-    const char* path = "rz_inject_test_tmp.deck";
+    const std::string path = tmp_deck("rz_inject_test_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 240\n nr = 32\n dz = 0.05 um\n dr = 0.08 um\n"
@@ -412,7 +412,7 @@ void injected(Comm& comm, const char* solver) {
     check(std::string("rz self_field M6 (") + solver + "): beam loaded at t_start in the window, Gauss drift, count",
           !early && n_at > 0 && n_end == n_at && gmax < 1e-11 * rmax,
           fmt("%.0f beam particles", double(n_end)) + fmt(", max|dGauss| %.1e of max rho", gmax / rmax));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 }  // namespace
 

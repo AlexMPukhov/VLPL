@@ -51,8 +51,8 @@ and Z n_i = n_e the target is exactly neutral at t = 0.
      the field solver it leaves B = 0 (test S6, 2e-31), so the filter radiates nothing. L psi = r: DFT in y and z (mixed
      radix), per transverse mode a tridiagonal system along x (s = 1 - hx^2 lambda / 4 > 0 under RIP-CC's stability
      limit, b = -2 - hx^2 lambda / 2; open x: Neumann at node 0, psi_N-1 = psi_N-2 for the last node, which is no Gauss
-     node; the mode lambda = 0 pinned, psi_0 = 0), the partitioned solve of iRIP with ranks along x (src/xlines.hpp).
-     y and z periodic (no pml, no side tube), ranks along x only; otherwise the local filter is used with a warning
+     node; the mode lambda = 0 pinned, psi_0 = 0), the partitioned solve of iRIP on any rank grid (src/xlines.hpp, src/ysplit.cpp).
+     y and z periodic (no pml, no side tube), any rank grid (decision 147); otherwise the local filter is used with a warning
      (decision 71; a test in test_cart2d). Cost: two transforms and a line
      solve per pass, 2-4 times the RIP-CC field step at 2D sizes.
    - `local` (decision 64): per pass three steps a = x, y, z: w = D J (0 at nodes that are no Gauss points),

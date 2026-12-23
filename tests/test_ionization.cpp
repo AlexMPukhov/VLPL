@@ -14,8 +14,8 @@
 
 namespace {
 const double LAM = 0.8e-6, DX = 2 * M_PI / 40;          // the test grids: dx = lambda0 / 40, dt = dx
-Config deck_config(const std::string& text, const char* path) {
-    if (FILE* f = std::fopen(path, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+Config deck_config(const std::string& text, const std::string& path) {
+    if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     Deck dk = Deck::read(path);
     return Config::from_deck(dk);
 }
@@ -140,7 +140,7 @@ static void ion_constant_field(Comm& comm) {
     {
         const double ip = 13.598434599702, w = 0.02 / DX, E = field_for_rate(ip, 1, 0, w);
         Config c = deck_config(box_deck(" element = H\n ionization = adk\n ionization_current = false\n mobile = false\n density = 1e-3\n"
-                                        " ppc_x = 4\n ppc_y = 8\n ppc_z = 8\n", false), "ion_tmp.deck");
+                                        " ppc_x = 4\n ppc_y = 8\n ppc_z = 8\n", false), tmp_deck("ion_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         const double n = states(s, idx(s, "ion"), 1, comm)[0];
@@ -165,7 +165,7 @@ static void ion_constant_field(Comm& comm) {
         std::vector<double> w(5, 0.0);
         for (int k = 0; k < 4; ++k) w[size_t(k)] = ion_rate(ion_level(ip[size_t(k)], k + 1, 1, 0, false, 6, LAM, DX), E);
         Config c = deck_config(box_deck(" element = Ar\n ionization = adk\n max_charge_state = 4\n ionization_current = false\n mobile = false\n"
-                                        " density = 1e-3\n ppc_x = 4\n ppc_y = 8\n ppc_z = 8\n", false), "ion_tmp.deck");
+                                        " density = 1e-3\n ppc_x = 4\n ppc_y = 8\n ppc_z = 8\n", false), tmp_deck("ion_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         if (perm) {                                       // reversed order of the ions
@@ -210,7 +210,7 @@ static void ion_pulse(Comm& comm) {
     const double ref[5] = {0, 0, 0, 0.560844, 0.439155};       // python3 tools/ionization_ref.py pulse (continuous, n = 400000)
     const double disc[5] = {0, 0, 0, 0.560852, 0.439148};      // ... pulse --discrete dt (the field of the MC scheme)
     Config c = deck_config(box_deck(" element = C\n ionization = adk\n max_charge_state = 4\n ionization_current = false\n mobile = false\n"
-                                    " density = 1e-3\n ppc_x = 8\n ppc_y = 8\n ppc_z = 8\n", false), "ion_tmp.deck");
+                                    " density = 1e-3\n ppc_x = 8\n ppc_y = 8\n ppc_z = 8\n", false), tmp_deck("ion_tmp.deck"));
     Simulation s(c, comm);
     s.init();
     const double tau = 4 * 2 * M_PI, t0 = 3 * tau, E0 = 0.055;
@@ -244,7 +244,7 @@ static void ion_energy(Comm& comm) {
     for (int v = 0; v < 3; ++v) {
         Config c = deck_config(box_deck(std::string(" element = H\n ionization = adk\n mobile = false\n density = 0.05\n") +
                                             (v == 2 ? " ionization_current = false\n" : "") + " ppc_x = 2\n ppc_y = 2\n ppc_z = 2\n",
-                                        v > 0), "ion_tmp.deck");
+                                        v > 0, " shape = 1\n"), tmp_deck("ion_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         s.fields->ey.fill(E);
@@ -287,7 +287,7 @@ static void ion_gauss(Comm& comm) {
                 "numerics {\n shape = 2\n}\n"
                 "species ion {\n" + ion + " ppc_r = 2\n ppc_theta = 8\n zmin = 0.06 um\n zmax = 0.26 um\n rmax = 0.25 um\n ionization_electrons = e\n}\n"
                 "species e {\n charge = -1\n mass = 1\n density = 0\n ppc_theta = 8\n}\noutput {\n dir = ion_tmp_out\n}\n";
-        Config c = deck_config(t, "ion_tmp.deck");
+        Config c = deck_config(t, tmp_deck("ion_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         const double E = 0.02;
@@ -315,7 +315,7 @@ static void ion_gauss(Comm& comm) {
 // I6. The charge per particle in the push: C4+ (no ionization in E = 0.01: the next level needs 392 eV) mobile in a uniform E_y,
 //     10 steps: u_y = 4 E t / m exactly (the push of a pure E field).
 static void ion_push(Comm& comm) {
-    Config c = deck_config(box_deck(" element = C\n charge_state = 4\n ionization = adk\n density = 1e-3\n", false), "ion_tmp.deck");
+    Config c = deck_config(box_deck(" element = C\n charge_state = 4\n ionization = adk\n density = 1e-3\n", false), tmp_deck("ion_tmp.deck"));
     Simulation s(c, comm);
     s.init();
     const int ii = idx(s, "ion");
@@ -333,12 +333,12 @@ static void ion_push(Comm& comm) {
 //     implicit mover, the electron species missing or the ion species itself, an unknown BSI model.
 static void ion_deck(Comm& comm) {
     const std::string base = box_deck(" element = N\n ionization = adk\n density = 1e-3\n", true);
-    deck_config(base, "ion_tmp.deck");
+    deck_config(base, tmp_deck("ion_tmp.deck"));
     int rejected = 0;
     for (const char* o : {"species ion.element=Xx", "species ion.max_charge_state=8", "species ion.charge=2", "species ion.ionization=none",
                           "numerics.mover=implicit", "species ion.ionization_electrons=ion", "species ion.ionization_electrons=none",
                           "species ion.ionization_bsi=posthumus"}) {
-        Deck x = Deck::read("ion_tmp.deck");
+        Deck x = Deck::read(tmp_deck("ion_tmp.deck"));
         x.override_from(o);
         try {
             Config c = Config::from_deck(x);
@@ -346,7 +346,7 @@ static void ion_deck(Comm& comm) {
             s.init();
         } catch (const std::exception&) { ++rejected; }
     }
-    Config c = deck_config(base, "ion_tmp.deck");
+    Config c = deck_config(base, tmp_deck("ion_tmp.deck"));
     size_t ci = 0;
     while (ci < c.species.size() && c.species[ci].name != "ion") ++ci;
     const IonizationConfig& I = c.species[ci].ion;
@@ -354,7 +354,7 @@ static void ion_deck(Comm& comm) {
                     I.l[0] == 1 && I.l[5] == 0 && std::abs(I.ip_eV[6] - 667.0461377) < 1e-9;
     check("ionization I7: deck (N: Z = 7, mass, NIST energies, l), 8 invalid combinations rejected", ok && rejected == 8,
           fmt("rejected %.0f of 8", rejected));
-    if (comm.rank == 0) std::remove("ion_tmp.deck");
+    std::remove(tmp_deck("ion_tmp.deck").c_str());
     // the table: H .. Lr complete (and D), energies rising with k, l in 0 .. 3; spot values (NIST ASD 5.12)
     bool tab = elements().size() == 104;
     int z = 0;

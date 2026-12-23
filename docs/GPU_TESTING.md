@@ -1686,3 +1686,52 @@ P6 identical, 4021 positrons); GPU regression all cases match; GPU `tests/mpi.sh
 exit 0, 146 comparisons (Breit-Wheeler cascade: energies identical, qed.txt 2.7e-17, pair weight 1.9496746777e-02 on
 1 and 2 ranks); CPU unit tests 0 failures, CPU regression all cases match, CPU `tests/mpi.sh` NP=8 (before the merge,
 4 Slurm segments) exit 0.
+
+## External audit fixes and a warp-aggregated box add (branch gpt-audit-fixes, 2026-12-19)
+
+Done on the GPU workstation (RTX 5090, CUDA 13.0, `-arch=sm_120`; sm_90 compile only) from main b40c5a2 plus this branch. Logs:
+`$WORK/gptaudit_gpu/` on the CPU cluster. CPU on one cluster node (g++ 15.3 -O3, 24 threads, job 22142).
+
+**The CUDA build of main was broken** since e7435d2 (2026-12-03): nvcc parsed `std::vector<double> x(size_t(dims[k]));`
+in `plasma_state.cpp` as a function declaration (g++ does not). Fixed on this branch.
+
+**Correctness of the branch** (the fixed_sum / species fixes of an external audit and the plasma_state fix):
+- GPU: `build-gpu/tests` 856 ok, 0 failures (30 min); `tests/regression/run.sh`: all 7 cases match the references.
+- CPU: `build/tests` 871 ok, 0 failures (99 min on 24 threads); regression: all 7 cases match.
+
+**Warp-aggregated box add** (proposed by the audit; not merged): `block_add` groups the lanes of a warp that add into the
+same shared-memory cell (`__match_any_sync`), sums them by shuffles and lets one lane do the two 32-bit atomics. It is
+correct (856 ok, `block_add ... exact`: 0 wrong cells, box = global to 3.6e-15) but **slower in every case**. Box
+kernel per call (`nsys`, first 120 calls, tile 6) on the streaming deck, 2 2 2 and 4 4 4 particles per cell:
+
+| ppc | shape | global push | box (main) | box + warp |
+|---|---|---|---|---|
+| 8 | 1 | 391 us | 452 us | 470 us (+4 %) |
+| 8 | 2 | 804 us | 966 us | 1133 us (+17 %) |
+| 64 | 1 | 4.17 ms | 3.55 ms | 3.75 ms (+6 %) |
+| 64 | 2 | 9.90 ms | 7.63 ms | 10.16 ms (+33 %) |
+
+Wall time of 448 steps (3 runs each, all equal to 0.1 s): 64 ppc shape 2: global 8.5 s, box 7.9 s (tile 6), box + warp
+9.6 s. The lanes of a warp rarely add into the same cell at the same moment, so `__match_any_sync` and the serial
+shuffle loop cost more than the atomics they save.
+
+**At 64 particles per cell the box kernel beats global atomics** (-15 % for shape 1, -23 % for shape 2; at 8 per cell
+it stays 1.16-1.20x slower, as in the tenth check: the fixed cost per tile is spread over more particles). **The whole
+run does not gain**, see the next section.
+
+## Box deposit chosen automatically above 32 particles per cell: tried and dropped (branch gpu-box-auto, 2026-12-20)
+
+Tried: `deposit = auto` picking the box on one GPU when a mobile species has more than 32 particles per cell (commit
+57371ba, reverted). Correct (box tests ok; at 64 ppc the automatic box = global to 3.5e-14, Gauss 1.4e-14; GPU suite
+0 failures, regression ok), but slower. Wall time of 448 steps, streaming deck at 4 4 4 particles per cell, RTX 5090,
+3 runs each (all equal):
+
+| shape | global | box, tile 8 (the default) | box, tile 6 | box, tile 4 |
+|---|---|---|---|---|
+| 1 | 3.9 s | 4.5 s | 3.9-4.0 s | 4.1 s |
+| 2 | 8.5 s | 9.1 s | 7.9 s | 8.2 s |
+
+The box needs a tile sort every step (0.48 s of the 4.5 s), which the kernel comparison above leaves out, and with the
+default 8-cell tiles the box kernel itself is no faster than the atomics (push_deposit 8.09 s vs 8.13 s, shape 2). The
+only gain is 7 % for shape 2 with 6-cell tiles. Alexander, 2026-12-20: "Drop it". `auto` keeps global on the GPU;
+`deposit = box` with `tile = 6 6 6` stays available by hand for dense shape-2 runs.

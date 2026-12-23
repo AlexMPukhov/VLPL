@@ -29,15 +29,10 @@ template <class T> static Buf<T>& scratch(int which, size_t n) {
 
 // dst[q] = src[P[q]]
 void attr_gather_kernel(unsigned char* dst, const unsigned char* src, int es, const int* P, long n) {
-    if (es == 8) {
-        unsigned long long* d = reinterpret_cast<unsigned long long*>(dst);
-        const unsigned long long* s = reinterpret_cast<const unsigned long long*>(src);
-        par_for(n, [=] HD(long q) { d[q] = s[P[q]]; });
-    } else {
-        unsigned int* d = reinterpret_cast<unsigned int*>(dst);
-        const unsigned int* s = reinterpret_cast<const unsigned int*>(src);
-        par_for(n, [=] HD(long q) { d[q] = s[P[q]]; });
-    }
+    if (es == 8)
+        par_for(n, [=] HD(long q) { copy_word<unsigned long long>(dst + 8 * q, src + 8 * long(P[q])); });
+    else
+        par_for(n, [=] HD(long q) { copy_word<unsigned>(dst + 4 * q, src + 4 * long(P[q])); });
 }
 
 // ---------------------------------------------------------------- registry
@@ -116,10 +111,10 @@ AttrTable Species::table() {
 // or F32 attribute puts the following F64 at a 4-byte offset.
 void attr_unpack_rows(AttrTable T, const unsigned char* B, long n0, long m) {
     par_for(m, [=] HD(long q) {
-        const unsigned* s = reinterpret_cast<const unsigned*>(B + q * T.R);
+        const unsigned char* s = B + q * T.R;
         for (int a = 0; a < T.n; ++a) {
-            unsigned* d = reinterpret_cast<unsigned*>(T.p[a] + (n0 + q) * T.es[a]);
-            for (int w = 0; w < (T.es[a] >> 2); ++w) d[w] = *s++;
+            unsigned char* d = T.p[a] + (n0 + q) * T.es[a];
+            for (int w = 0; w < (T.es[a] >> 2); ++w, s += 4) copy_word<unsigned>(d + 4 * w, s);
         }
     });
 }
@@ -230,10 +225,10 @@ void migrate_pack(AttrTable T, const int* F, const int* P, int* L, unsigned char
         if (!F[p]) return;
         const long q = P[p];
         L[q] = int(p);
-        unsigned* d = reinterpret_cast<unsigned*>(B + q * T.R);
+        unsigned char* d = B + q * T.R;
         for (int a = 0; a < T.n; ++a) {
-            const unsigned* s = reinterpret_cast<const unsigned*>(T.p[a] + p * T.es[a]);
-            for (int w = 0; w < (T.es[a] >> 2); ++w) *d++ = s[w];
+            const unsigned char* s = T.p[a] + p * T.es[a];
+            for (int w = 0; w < (T.es[a] >> 2); ++w, d += 4) copy_word<unsigned>(d, s + 4 * w);
         }
     });
 }
@@ -247,13 +242,10 @@ void migrate_fill(AttrTable T, const int* F, const int* P, const int* L, long n,
         if (F[t]) return;
         const long dst = L[(n - 1 - t) - (m - P[t])];
         for (int a = 0; a < T.n; ++a) {
-            if (T.es[a] == 8) {
-                unsigned long long* v = reinterpret_cast<unsigned long long*>(T.p[a]);
-                v[dst] = v[t];
-            } else {
-                unsigned* v = reinterpret_cast<unsigned*>(T.p[a]);
-                v[dst] = v[t];
-            }
+            if (T.es[a] == 8)
+                copy_word<unsigned long long>(T.p[a] + 8 * dst, T.p[a] + 8 * t);
+            else
+                copy_word<unsigned>(T.p[a] + 4 * dst, T.p[a] + 4 * t);
         }
     });
 }

@@ -17,6 +17,17 @@ void filter_currents_cart(Fields& f, Field& w, const Domain& d, Comm& comm, int 
 // scale (the projection and the local filter smooth only the longitudinal current, and a relativistic drift is then
 // unstable). D J' = T D J exactly on any boundary and decomposition. J reduced; guards zero afterwards.
 void filter_currents_binomial(Fields& f, Field& w, const Domain& d, Comm& comm, int passes);
+// The same filter T on three fields in the layout of (Jx, Jy, Jz) (the implicit mover's deposit, decision 137). J reduced;
+// guards zero afterwards.
+void filter_currents_binomial(Field* const J[3], Field& w, const Domain& d, Comm& comm, int passes);
+// Its exact transpose T^t on three fields in that layout (the implicit mover's work field Et, decision 137): sum (T J) . E
+// = sum J . (T^t E) over the owned values for any J, E, so the work of T^t Et on the particles' paths is the work of Et on
+// the filtered current, and W + K stays conserved. Per step along a: T_a on the other components is symmetric; S_a = 1 -
+// (h_a^2 / 4) M d_a^t P d_a (M: the faces between two Gauss nodes, P: the Gauss nodes) has the transpose 1 - (h_a^2 / 4)
+// d_a^t P d_a M, i.e. the mask moves from the changed faces to the read ones. The steps of different axes commute, so the
+// order is free. E with valid guards on entry; the owned values change, the guards are exchanged again (those outside an
+// open edge keep their values).
+void filter_binomial_adjoint(Field* const E[3], Field& w, const Domain& d, Comm& comm, int passes);
 // rho <- T_z T_y T_x rho, passes times (the charge the filtered current carries); rho reduced, guards zero afterwards.
 void filter_rho_cart(Field& rho, Field& w, const Domain& d, Comm& comm, int passes);
 
@@ -46,7 +57,7 @@ template <class Step> void flat_filter_steps(const Domain& d, Field* const* X, i
 // over the Gauss nodes (Neumann at an open x edge), J <- J + G psi, G = (dx, mu_x^2 dy, mu_x^2 dz) the gradient of
 // RIP-CC's Gauss law. Then D J' = T D J exactly, as with filter_currents_cart, but the change G psi only moves charge and
 // radiates nothing in RIP-CC and iRIP (test S6), while the local filter changes one component at a time (J_a alone),
-// which adds a grid-scale transverse current that radiates. y and z periodic, ranks along
-// x only (the DFT in y, z and the line solves of src/xlines.hpp). W: its work arrays, made on first use.
+// which adds a grid-scale transverse current that radiates. y and z periodic, any rank
+// grid (the DFT in y, z and the line solves of src/xlines.hpp). W: its work arrays, made on first use.
 struct FilterProjWork;
 void filter_currents_proj(Fields& f, Field& w, std::shared_ptr<FilterProjWork>& W, const Domain& d, Comm& comm, int passes);

@@ -1,6 +1,6 @@
 # Hybrid fluid markers (decision 132)
 
-**Status: stage 1** (plus markers from a plasma state file, collisions with PIC particles, Spitzer nu and markers back to particles, 2026-12-05). Asked for by Alexander (2026-12-04) to model the dense, non-expanding part of a solid foil without
+**Status: stage 1** (plus markers from a plasma state file, collisions with PIC particles, Spitzer nu and markers back to particles, 2026-12-05; impact ionization of the markers, 2026-12-17). Asked for by Alexander (2026-12-04) to model the dense, non-expanding part of a solid foil without
 kinetic particles: "one can consider [the Drude medium] as consisting of movable hybrid neutral particles carrying current and
 pressure. They can be moving according to j x B force and grad P. We can use them to bridge the hydro to PIC."
 
@@ -54,15 +54,66 @@ dir/hybrid.txt: markers, kinetic sum m v^2 / 2, thermal sum 3/2 w (Z T_e + T_i),
 
 which is constant to the medium and mover tolerances except for the work of the medium force on the fluid (the fluid's motion
 does not yet enter the medium equation: no motional term v x B in the Drude electrons' field) and the pressure work, which is
-not exactly the adiabatic change (a PIC-type fluid scheme). Both are measured in the tests.
+not exactly the adiabatic change (a PIC-type fluid scheme). Both are measured in the tests. hybrid.txt writes them since the
+start (2026-12-12, decision 137): force_work and pressure_work, the kinetic energy the markers gained from the medium force and
+from the pressure (per marker step, per marker 1/2 m (|v + dv_f|^2 - |v|^2) and 1/2 m (|v + dv|^2 - |v + dv_f|^2), dv_f the
+force part), then lost_px/py/pz and impulse_px/py/pz (Hybrid::lost, Hybrid::impulse). Test H5c.
+With the current filter (`numerics.filter_passes > 0`, implicit mover only) the medium force uses T^t E, the field the PIC
+particles feel (decision 137), and the medium is filtered like the particles: the field step sees T u, the medium equation
+T^t Et, the Gauss law T(-div P); the medium current joins the unknowns of the medium GMRES because the filter makes its self
+term nonlocal (docs/specs/implicit_mover.md, tests H5d, M12).
+
+### The motional term (hybrid.motional, decision 138; on by default since decision 148)
+
+Off, with a warning, where it is not implemented: the implicit mover with filter_passes > 0, numerics.medium_theta. Without it
+the total energy grows by the force work (hybrid.txt).
+
+With `motional = true` the medium moves with the markers, so the field pays the work of the medium force. V is the markers'
+mass-weighted velocity at the current positions (Hybrid::deposit_medium). Per field step (medium_motional, from B^n, P^n):
+(1) the Drude electrons feel E + V x B (medium.me), which pays the u x B part of the force; (2) the medium charge
+rho_m = -div P rides with the fluid: a convective current mj joins the field current and moves P (P += dt mj), so the Gauss
+law stays exact. `motional_form = charge` (default): R = rho V at the charge positions, V the mass-weighted mean of the
+current nodes around the charge, mj = the transpose of the interpolation of E to the charges; the medium force then uses rho E at
+the charges, shared to the same nodes by mass (instead of (P . grad) E), so the field pays exactly the force work
+(momentum is kept as well: lost_px = 0). Since 2026-12-22 (decision 150) the nodes are all current nodes around the
+charge (two Jx, two Jy, in 3D two Jz): with the two Jx nodes alone the force on edge charges of a tilted surface, which have no
+markers at these nodes, was lost without a trace in lost_px (test H4, p-polarized: error of the momentum 7.6 % / 25 % in x / y; now
+1.0 % / 4.7 %, the same as without motional). `motional_form = dipole`: mj = -d_b(V_a P_b), the adjoint of
+the (P . grad) E force; it transports P as a density, dP/dt = -V dP/dx - P dV/dx in 1D, and in an expanding plasma the
+second term damps the ambipolar field. Exact up to the time levels (B^n, P^n in the motional terms, (F^n + F^{n+1}) / 2
+and P^{n+1} in the force). Refused with `filter_passes > 0`.
+`motional_current = markers` (default): the markers carry the Drude electron velocity u = J / wp^2, so the current moves
+with the fluid. Before each marker step every marker fits its u afresh, from u = 0 (stable, H7d), by `motional_sweeps` (10)
+Jacobi sweeps u += S^T (J - D(u)) / wp^2, D(u) = sum Z w S u / dV the current the markers carry (S the linear weights of
+wp^2); the rest, J - D(u), stays on the grid, and after the move J = (J - D(u)) + D(u) at the new positions (unchanged when
+the markers do not move). The remapping error shows in the rebuild term. With `motional_current = grid` J stays on the grid
+while wp^2 moves: a moving mirror (H7b) then reflects ~R0 W0 instead of R0 W0 (1 - beta) / (1 + beta), because the
+re-deposit of wp^2 (rebuild) returns about the force work to the medium.
+Tests (test_hybrid): H7a, a slab moving with V through B_z polarizes to E_y = V B_z (E + V x B = 0): E_y / (V B) - 1 = -1.8e-4,
+total energy -1.4e-5 of the energy moved, Gauss 3e-14; without motional E_y = 0. H7b, the H2 mirror moving at beta = +-0.02:
+the total is conserved to 3.0e-4 / 5.6e-4 W0 against a force work of +-3.9e-2 W0 (the time levels: 7e-5 / 2.9e-4 at dx / 2;
+without motional it changes by the force work), and the reflection has the Doppler factor, R / Doppler - 1 = -1.4e-3 /
+-3.1e-3, rebuild 1.3e-3 / 5.4e-4 W0 (motional_current = grid: +3.6e-2 / -5.1e-2, rebuild 3.5e-2 / 5.0e-2 W0). H7d, stability:
+a uniform periodic medium in B_z = 0.1 with ballistic thermal markers (v_th = 0.02) and E noise; u is fitted from 0 in every
+step (a u kept from the last step grew x3 per 1200 steps: the parts of u the grid does not see accumulated). 10 ps (60000
+steps): the electric + medium energy stays flat (last / first quarter 1.04 at 30 n_c, 1.12 at 0.5 n_c), total 5e-6 / 1.6e-5 of
+the kinetic energy; the markers lose 0.5 % / 1.8 % of it to the remapping (rebuild). The current on the grid grows linearly
+(x12 in 2 ps), without motional x14 / x4 at a far lower level. H7c, an expanding dilute polarized layer
+(v_x linear in x, P_x = E0 inside, D = E0 uniform): the charge form gives d int P_x dx / (E0 dL) = 0.926 at L / L0 - 1 = 0.34
+(exact would be 1; the central transport of the sharp edge charge is dispersive and some charge reaches the first cell
+beyond the markers, where V = 0, and stays), the dipole form 1e-4 (int P conserved); energy to 2 % of the force work (the
+time levels), Gauss 1.5e-18.
 
 ## Deck
 
-    hybrid { density (n_e / n_c = Z n_i / n_c), profile = f(x, y, z), element | mass (m_e; default proton), charge_state = 1,
-             T_e = 0, T_i = 0 (eV, keV), collision_frequency = 0 (nu / omega0), gamma = 5/3, ppc_x = ppc_y = ppc_z = 2,
+    hybrid { density (n_e / n_c = Z n_i / n_c) | ion_density (n_i / n_c), profile = f(x, y, z), element | mass (m_e;
+             one is required, decision 148), charge_state = 1 (0 only with ion_density), T_e = 0, T_i = 0 (eV, keV),
+             collision_frequency = 0 (nu / omega0; spitzer with plasma_state) | spitzer | lee_more, gamma = 5/3, ppc_x = ppc_y = ppc_z = 2,
              every = 10, force = true, pressure = true, collisions = true, coulomb_log = 0, profile_every = 0,
-             collision_frequency = <nu / omega0> | spitzer,
-             plasma_state = <ion species>, switch_density, return_density = switch_density }
+             motional = true, motional_form = charge | dipole, motional_current = markers | grid, motional_sweeps = 10,
+             ionization = false, recombination = false,
+             plasma_state = <ion species>, switch_density, return_density = switch_density,
+             return_density_from = all | markers, switch_atoms = 0, return_atoms = switch_atoms }
 
 Needs `numerics.solver = irip` (the medium); works with particles and either mover. The run summary prints the sound speed
 c_s = sqrt(gamma (Z T_e + T_i) / (M + Z)) and the fluid Courant number c_s dt_h / dx.
@@ -131,6 +182,10 @@ pushed the markers with -p A while it lost no momentum. The electron pressure re
 Tests: H5a, an electron beam (beta = 0.05) in cold markers (30 n_c, lnL = 10) against the NRL slowing-down rate,
 nu_s = k0 r_e lnL / beta^3 [2 n_e + Z^2 n_i (1 + m / M)] with |v| falling at nu_0^ee: momentum loss 0.0634 vs 0.0638;
 H5b, a full run: the markers' momentum and energy change = the collision totals (4e-15, 4e-13).
+H5c (decision 137), a PIC electron beam (u_x = 0.1) through a marker slab, 3 marker steps: the markers' kinetic energy change
+= force_work + pressure_work to 4.6e-16 (both nonzero, 1.1e-5 and 1.5e-5); with pressure = false = force_work to 0, pressure_work 0.
+H5d (decision 137): E_x = g y + a (-1)^j, uniform P_y, u = 0, one accumulation with filter_passes = 2: the impulse at the J_y nodes
+= dt P_y g to 2.4e-15 (the Nyquist mode removed, the gradient kept); without the filter it is 2.7 off (the Nyquist mode).
 
 
 ## Collision frequency of the medium (collision_frequency = number | spitzer)
@@ -155,9 +210,123 @@ dir/hybrid.txt (with converted, converted_ions, converted_energy). The particles
 species. The medium of the marker disappears with it (wp^2 rebuilt; its J energy booked as rebuild); the polarization P stays
 on the grid (frozen where wp^2 = 0, the Gauss law exact). Why: single markers can leave an expanding foil and drift
 through the corona, and nothing turned the expanding foil surface back into kinetic plasma.
+After a conversion the remaining markers take their density without the converted ones as the reference of the next adiabatic
+update (2026-12-15): before, a marker next to converted ones saw its density fall at the next step and cooled as if it had
+expanded, with no pressure work to pay for it. Test P7c (markers at rest, no force, no pressure: the energy of the markers
+plus that converted over the next step is constant to 1e-16; -5.6 % before).
+`return_density_from = all` (the default since 2026-12-15; markers: the old way) puts the threshold on the full n_e at the marker, Z ns + the PIC electrons
+(the same quadratic weights). With the markers alone a marker at the foil surface sees about half the density (nothing on
+the vacuum side) and converts too early; each conversion uncovers the next layer. Test P7d (markers at rest: step 2 converts
+0 markers, with the markers alone 196).
 Test P7 (test_plasma_state): all markers converted against the analytic state of the file (electrons -1.7e-15, ions, charge
 2e-16, momentum 1.3e-15, T_e 100.015 / 100 eV, T_i 20.002 / 20 eV, energy error 1.3e-11), and a threshold between that
 converts exactly the markers below it.
+
+## Impact ionization of the markers (hybrid.ionization = true; decision 139)
+
+Z of a marker is no longer fixed: with `ionization = true` (needs `element`) the markers are ionized by electron impact,
+with the RBEB cross-sections sigma_k of the PIC impact ionization (impact.hpp, the same levels I_k of atomic.hpp), in two
+channels:
+
+- Thermal, by the marker's own electrons: dZ/dt = n_e [(1 - f) <sigma_k v> + f <sigma_k+1 v>] with Z = k + f (the mix of
+  floor and ceil, as the loader and the conversion), n_e = Z n_i (n_i of the last marker step). <sigma_k v> is the average
+  over a Maxwell-Juettner distribution at T_e, tabulated once per element (`hybrid_rate_table`: 160 points, 0.05 eV ..
+  4 MeV; stored as <sigma v> exp(I_k / T), which is smooth, and multiplied by the exact exp(-I_k / T) at the lookup).
+  The electrons pay: 3/2 Z T_e + C(Z) is constant per marker, C(Z) = sum of I_k up to Z (linear in f between). Midpoint
+  sub-steps with dZ <= 0.02 and |dT_e| <= 2 % per sub-step.
+- By the PIC electrons, in the collision cells (`hybrid_collide`): per electron and marker cell the probability
+  1 - exp(-n_i sigma_k v dt) with the level k drawn from the floor/ceil mix (`impact_pair`, as for PIC ions, several levels
+  in one step possible); the electron is slowed by the mean energy lost per event (no secondary PIC electron is made: it
+  joins the marker electrons), the energy and momentum it loses go to the markers of the cell, I_k into the ionization
+  energy and the rest into T_e. Every marker of the cell gets the same dZ (sum of the events / sum w), capped at Z_nuc.
+  Neutral markers (Z = 0) have no Coulomb collisions, only these.
+
+When Z changes the marker mass w (M + Z) changes with it: v is scaled by (M + Z) / (M + Z') (momentum kept), the kinetic
+energy change goes into T_e, and the Drude velocity the marker carries (motional) by Z / Z'. The medium follows at the next
+deposit (wp^2 = sum Z w S / dV). No field ionization of markers (Alexander, accepted on 2026-12-21, decision 139): in a strong field a marker becomes PIC particles and ADK takes over.
+dir/hybrid.txt: `ionizations` (sum w dZ, all channels, net of recombination), `ionizations_pic` (by PIC electrons), `ionization_energy` (sum of
+the ionization energies, part of the total column), `ionization_deficit` (heat T_e could not pay), `recombinations` (sum w (-dZ) of the markers whose Z fell in a
+step).
+
+Dense neutral matter: with plasma_state `switch_atoms` (n_i / n_c, 0: off) every point with n_i >= switch_atoms becomes a
+marker too, whatever its charge state (Z = 0 included); `return_atoms` (default switch_atoms) keeps such markers from going
+back to particles while their n_i stays above it. Without a hydro file, `ion_density` (n_i / n_c, instead of density)
+allows `charge_state = 0`.
+
+Tests (test_hybrid H8, test_plasma_state P8):
+
+- H8a: the table against the direct momentum integral (H, He, Al levels 0, 4, 8, 12; 3 eV .. 20 keV): 4.1e-4; against the
+  measured rates (Voronov 1997 fits, 10 .. 300 eV): H -8 % .. +7 %, He +5 % .. +24 % (RBEB itself).
+- H8b: hydrogen markers (Z0 0.1, 20 eV, 100 n_c) against an RK4 solution of the rate equation for (Z, T_e): 6.2e-4,
+  energy 5.8e-16; carbon (Z0 2, 300 eV, 10 n_c): the average-ion mix against the full populations of all charge states:
+  mean Z to 0.4 % (Z 4.125 vs 4.142 at t = 1000).
+- H8c: full run, uniform hydrogen markers (300 steps): each marker follows hybrid_thermal_ionize to 1.1e-15, thermal +
+  ionization energy constant to 2.9e-14, wp^2 = Z n_i to 4e-15.
+- H8d: 1e5 electrons of 1 keV through neutral H markers: events / (1 - exp(-n sigma v dt)) - 1 = +0.0039 (4877 events),
+  32.9 eV lost per event; no Coulomb collision at Z = 0.
+- H8e: full run, neutral H markers and hot PIC electrons: sum w dZ = the counted ionizations (3e-15), momentum 7e-16, energy
+  (incl. the ionization energy) 1.4e-14.
+- P8: a state file with neutral Al (Z = 0) on one side: markers exactly where n_i >= switch_atoms or n_e >= switch_density
+  (0 points on the wrong side, 714 neutral markers, Z as in the file to 1e-14); the return step converts exactly the markers
+  below both thresholds (514 of 514) and keeps the dense neutral ones (562).
+
+Without recombination Z only rises; fine while the markers are heated, not for a cooling dense plasma: see the next section.
+
+### Three-body recombination (hybrid.recombination = true; needs ionization)
+
+The inverse of the thermal channel, by detailed balance with the same RBEB rates: an ion k + 1 recombines to k at
+n_e^2 <sigma_k v> exp(I_k / T_e) Lambda^3 / 2 (Lambda = h / sqrt(2 pi m T_e); statistical weights g_k = g_k+1, my choice),
+so the thermal channel alone relaxes to Saha. In the mix of floor / ceil: dZ/dt = n_e [(1 - f) S_fl + f S_fl+1] -
+n_e^2 Lambda^3 / 2 [f S~_fl + (1 - f) S~_fl-1] (S~ = S exp(I / T), the table hybrid_rate_tilde: the exponential cancels, no
+overflow at low T). The recombination energy heats the electrons through the same energy curve 3/2 Z T_e + C(Z) = const. Where
+the net rate changes sign within a sub-step the marker goes to that equilibrium (bisection on the energy curve) and stays
+for the rest of the marker step (the relaxation is fast in dense matter: stiff).
+The floor (Alexander, accepted on 2026-12-18, "Floor = file's Z"): Z never falls below the Z the marker had at load (marker
+attribute zf; with plasma_state the Z of the hydro equation of state, which contains pressure ionization), nor below 0.05.
+Why: Saha has no pressure ionization; for Al at solid density it gives Z = 0.11 at 2 eV, 1.0 at 10 eV (0.64, 2.0 with
+ion-sphere lowering), where cold Al has Z ~ 3: without a floor the cold foil would lose its conduction electrons. So
+recombination only takes back what ionization added.
+Tests: H9a, hydrogen (one level: the mix is exact) at 100 n_c from Z 0.9, 3 eV: the rate equation with detailed balance
+(sv from the RBEB integral, RK4) to 2.7e-4 at t = 0.03 .. 30 omega0^-1, the end state Z 0.534, 11.3 eV = Saha in SI units
+(h, m_e, e) to 7e-16, energy 3e-16; H9b, solid Al from Z 3.5 at 2 eV: down to the floor 3 exactly, T_e = 15.6658 eV =
+(3/2 3.5 2 eV + I_3 / 2) / (3/2 3), from Z 3 nothing; H9c, run (Al, 30 n_c, 30 eV, charge_state 1): kdeg of the setup = SI
+to 1.6e-11, Z 1.24 with recombination vs 2.45 without, floor kept, energy 1.3e-14.
+
+## Several ion species (decision 140)
+
+One fluid, several kinds of markers: block `hybrid` is kind 0, every block `hybrid_ions <name>` adds one kind with its own ion
+mass, element (ionization tables), charge state, density, temperatures and, from a plasma state file, its own file species.
+
+    hybrid_ions <name> { element | mass (m_e), charge_state = 1, density | ion_density, profile = that of hybrid,
+                         T_e, T_i = those of hybrid, enabled = true }       # without a plasma state file
+    hybrid_ions <name> { plasma_state = <ion species>, element }           # with one (n_i, Z, T, v from the file)
+    hybrid { ..., equilibrate = true }
+
+- Loading: every kind at the same points (the ppc lattice of `hybrid`), each with its own n_i dV and Z. With a plasma state
+  the switch is on the total n_e of the file at the point; every ion species of the file needs its kind (otherwise its
+  dense part would be lost), and every kind its ion species.
+- One fluid: the pressure step and the medium force give every marker at a place the same acceleration (force and mass
+  summed over all markers, mass w (M_k + Z) per marker), so the kinds do not separate. Missed: diffusion of one species
+  through the other (barodiffusion, thermodiffusion), small in the dense bulk the markers stand for.
+- Medium: wp^2 = sum Z w over all kinds. Spitzer: nu_p = nu(n_e,total, Z_p, T_e,p), n_e,total from the deposit of Z w;
+  the electron-weighted mean at a node is then C n_e sum Z^2 n / sum Z n, the mixture rate with Z_eff (test H10c).
+- Collisions with PIC particles: per cell one background population per kind (n_i, n_e, Z, T of that kind, all with the
+  mass-weighted v of the cell); the particles collide with each in turn; dP, dE go to all markers of the cell as before.
+  Kind 0 keeps the random numbers of one kind (bit-identical runs with one kind).
+- Ionization: per kind its element's tables. PIC impact: the ionizations of kind k go to the markers of kind k. Thermal:
+  n_e at the marker = the electrons of all kinds.
+- Equilibration (`equilibrate = true`, more than one kind): each step the kinds of a cell reach one mean T_e (Z w-weighted)
+  and one mean T_i (w-weighted): every marker of kind k is scaled by Tbar / T_k, so the spread within a kind stays (setting
+  every marker to the cell mean smoothed T inside one species: H10a then differed by 1e-3 from one kind). Energy kept
+  exactly, the moved energy in hybrid.txt, column `equilibration`.
+  Instant exchange: electron-electron at once, ion-ion fast in the dense plasma (a choice; Alexander, accepted on 2026-12-21, decision 140).
+- Back to particles: the threshold on the total n_e at the marker (all kinds convert together); the ions of kind k go to
+  the PIC species of the file species of kind k.
+- Tests (tests/test_hybrid_kinds.cpp, test_plasma_state P10): H10a a D-T slab expanding into vacuum: D and T co-move to
+  round-off, and the run equals one kind of the mean mass (the one-kind code is the reference); H10b equilibration against
+  the analytic means, energy to round-off, off keeps every kind; H10c Spitzer of an H-C mixture against NRL with Z_eff;
+  P10 a file with Al and C: each kind's w and Z equal its species at the point, switch on the total n_e, electrons of all
+  points, return of both kinds to their species (counts, charge, momentum).
 
 ## Profile output
 
@@ -165,7 +334,7 @@ hybrid.profile_every = N: dir/hybrid_profile.txt every N steps, per global cell 
 markers (sums over the cells across, reduced over the ranks).
 ## Not yet
 
-RZ (the medium in RZ exists; the markers need the radial weights); Z and T from an equation of state; electron heat
-conduction; artificial viscosity (shocks); the motional field v x B in the Drude response; advecting P with the fluid;
+RZ (the medium in RZ exists; the markers need the radial weights); Z and T from an equation of state (Z now changes by
+impact ionization and recombination, not by field ionization); electron heat conduction; artificial viscosity (shocks);
 conversion of PIC particles into markers (only markers -> particles exists); restarts, moving window, GPU kernels
 for the marker loops (host loops now, the grid parts on the device).

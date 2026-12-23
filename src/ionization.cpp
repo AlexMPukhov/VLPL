@@ -294,7 +294,7 @@ void ionize_species(Simulation& s, Ionization& I, IonSpecies& e) {
     const double* W = ion.ptr<double>(Species::W);
     // with collisions the new electrons get their id at birth from the ion's id and the level (collisions.hpp: the shuffle in a
     // cell must not depend on positions that differ at round-off between decompositions)
-    long long* EID = s.collisions && el.slot("id") >= 0 ? el.ptr<long long>(el.slot("id")) : nullptr;
+    long long* EID = (s.collisions || (s.hybrid && s.cfg.hybrid.collisions)) && el.slot("id") >= 0 ? el.ptr<long long>(el.slot("id")) : nullptr;
     const long jb = I.nj;
     if (e.current) {
         ensure_keep(I.j0, size_t(3 * (jb + total))); ensure_keep(I.j1, size_t(3 * (jb + total))); ensure_keep(I.jqw, size_t(jb + total));

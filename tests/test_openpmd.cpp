@@ -120,9 +120,9 @@ double state_diff(Simulation& a, Simulation& b, bool& same_counts) {
 // C_t(0) = S_r(dr/2), S_t(0) = -C_r(dr/2), and for B: C_r(0) = -S_t(dr/2), S_r(0) = C_t(dr/2).
 static void openpmd_rz_axis(Comm& comm) {
     if (comm.size > 1) return;
-    const char* path = "rz_axis_out_tmp.deck";
+    const std::string path = tmp_deck("rz_axis_out_tmp.deck");
     {
-        std::FILE* f = std::fopen(path, "w");
+        std::FILE* f = std::fopen(path.c_str(), "w");
         std::fprintf(f, "grid {\n geometry = rz\n modes = 2\n lambda0 = 0.8 um\n nz = 32\n nr = 16\n dz = 0.05 um\n dr = 0.1 um\n boundary_z = periodic\n t_end = 2 fs\n}\n"
                         "numerics {\n solver = irip\n shape = 2\n filter_passes = 2\n}\n"
                         "species e {\n charge = -1\n mass = 1\n density = 0.05\n ppc_z = 2\n ppc_r = 2\n ppc_theta = 8\n uth_x = 0.05\n uth_y = 0.05\n uth_z = 0.05\n}\n"

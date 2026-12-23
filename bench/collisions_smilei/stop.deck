@@ -11,6 +11,7 @@ grid {
   t_end = 166.782 fs
 }
 numerics {
+  shape = 1                    # the default when this benchmark was run (2 since decision 148)
   seed = 7
 }
 species background {

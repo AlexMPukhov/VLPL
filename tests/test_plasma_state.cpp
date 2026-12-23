@@ -10,6 +10,7 @@
 //   P4: errors of the deck (no element, density with plasma_state, different ppc, no electrons).
 //   P6: hybrid markers from the file above hybrid.switch_density, particles below: the split, the marker state, wp^2.
 //   P7: markers back to particles below hybrid.return_density: electrons, ions, charge, momentum, T_e, T_i, energy.
+//   P8: hybrid.switch_atoms: neutral dense points (Z = 0) as markers; they stay markers (return_atoms).
 //   P5: laser.envelope = plasma_state: a0, waist, focus from the file; the envelope against the history; the field against
 //      the built-in Gaussian laser of the same pulse; refused decks.
 #include <cmath>
@@ -36,7 +37,7 @@ const double H_IPK = 2e22, H_TP = 100e-15, H_FW = 20e-15;   // laser history: W/
 // axes of the file in data order (label, first point um, spacing um, points)
 struct Ax { std::string l; double x0, dx; int n; };
 
-void write_state(const std::string& path, const std::vector<Ax>& ax, bool rz, bool with_history = true) {
+void write_state(const std::string& path, const std::vector<Ax>& ax, bool rz, bool with_history = true, bool neutral_left = false) {
     h5::Id f = h5::create_file(path);
     for (auto kv : {std::make_pair("openPMD", "1.1.0"), std::make_pair("basePath", "/data/%T/"),
                     std::make_pair("meshesPath", "meshes/"), std::make_pair("iterationEncoding", "fileBased"),
@@ -101,7 +102,7 @@ void write_state(const std::string& path, const std::vector<Ax>& ax, bool rz, bo
     const double nc = nc_si();
     put(me, "Al_density", [](double z, double a, double b) { return nal(z, a, b); }, {-3}, 1.0, false, nc);
     h5::attr(h5::open_dataset(me, "Al_density"), "element", "Al");
-    put(me, "Al_charge_state", [](double z, double, double) { return zal(z); }, {}, 1.0, false, 1);
+    put(me, "Al_charge_state", [&](double z, double, double) { return neutral_left && z < 0 ? 0.0 : zal(z); }, {}, 1.0, false, 1);
     put(me, "C_density", [](double, double, double) { return N_C; }, {-3}, 1.0, false, nc);
     put(me, "C_charge_state", [](double, double, double) { return Z_C; }, {}, 1.0, false, 1);
     put(me, "T_e", [](double, double, double) { return TE; }, {0, 0, 0, 0, 1}, 11604.518, false, 1);
@@ -112,9 +113,15 @@ void write_state(const std::string& path, const std::vector<Ax>& ax, bool rz, bo
     put(vg, rz ? "r" : "x", [](double, double t1, double) { return VR * t1 * C_SI; }, {}, 1.0, true, 1);
 }
 
+// one writer: every rank reads the file afterwards (all ranks writing the same HDF5 file fail on its lock)
+void write_state(Comm& comm, const std::string& path, const std::vector<Ax>& ax, bool rz, bool neutral_left = false) {
+    if (comm.rank == 0) write_state(path, ax, rz, true, neutral_left);
+    comm.barrier();
+}
+
 Config deck(const std::string& text) {
-    const char* p = "plasma_state_tmp.deck";
-    if (FILE* f = std::fopen(p, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+    const std::string p = tmp_deck("plasma_state_tmp.deck");
+    if (FILE* f = std::fopen(p.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     return Config::from_deck(Deck::read(p));
 }
 
@@ -123,7 +130,7 @@ double gsum(Comm& comm, double x) { comm.allreduce_sum(&x, 1); return x; }
 
 // P1: RZ, mix
 void p1(Comm& comm) {
-    write_state("ps_rz.h5", {{"z", -2, 0.1, 41}, {"r", 0, 0.1, 21}}, true);
+    write_state(comm, "ps_rz.h5", {{"z", -2, 0.1, 41}, {"r", 0, 0.1, 21}}, true);
     Config c = deck(R"(
 grid { geometry = rz
   lambda0 = 0.8 um
@@ -229,7 +236,7 @@ double ne_point(double zf, double xf, bool round) {
 
 // P2: cartesian2d, round, min_density
 void p2(Comm& comm) {
-    write_state("ps_2d.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    write_state(comm, "ps_2d.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
     const double cut = 2.5;
     Config c = deck(R"(
 grid { geometry = cartesian2d
@@ -309,7 +316,7 @@ output { dir = out_plasma_state_2d
 // the particles (n_e < switch) or to a marker (n_e >= switch), never both; the marker carries n_i dV, Zbar, T_e, T_i and v of
 // the analytic state at its point; particles + markers hold the electrons of all points; wp^2 of the medium sums to them.
 void p6(Comm& comm) {
-    write_state("ps_hy.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    write_state(comm, "ps_hy.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
     const double sw = 2.0;
     Config c = deck(R"(
 grid { geometry = cartesian2d
@@ -395,8 +402,8 @@ output { dir = out_plasma_state_hy
 // is the markers' (m u = m v), the pairs' spread gives T_e and T_i of the file, the energy is the markers' up to conv_error.
 // (b) A threshold between: exactly the markers with Z n < threshold go.
 void p7(Comm& comm) {
-    write_state("ps_hy.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
-    auto make = [&](double ret) {
+    write_state(comm, "ps_hy.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    auto make = [&](double ret, const std::string& extra = "") {
         return deck(std::string(R"(
 grid { geometry = cartesian2d
   lambda0 = 0.8 um
@@ -425,7 +432,8 @@ hybrid { plasma_state = Al
   switch_density = 2
   return_density = )") + fmt("%g", ret) + R"(
   ppc_x = 2
-  ppc_y = 2 }
+  ppc_y = 2
+)" + extra + R"( }
 output { dir = out_plasma_state_ret
   every = 0 }
 )");
@@ -528,11 +536,62 @@ output { dir = out_plasma_state_ret
         check("P7 return 3 n_c: exactly the markers with Z n < 3 n_c became particles", below > 0 && left > 0 &&
               H.conv_count == below && left == n0 - below, fmt("%.0f of %.0f markers converted", H.conv_count, n0));
     }
+    double p7c_step2 = 0;
+    // (c) Markers at rest, no force, no pressure, no collisions, gamma = 5/3, a marker step every field step: nothing moves the
+    // markers, so the adiabatic factor (n / n_last)^(2/3) must stay 1. Step 1 turns the markers below 3 n_c into particles;
+    // in step 2 the markers next to them must not cool because their neighbours are gone (before the fix their density fell
+    // and they lost thermal energy with no work done). Check over step 2: markers' energy + the energy of the markers
+    // converted in it - the heat given to them = constant.
+    {
+        Config c = make(3, "  every = 1\n  force = false\n  pressure = false\n  collisions = false\n  return_density_from = markers");
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        {
+            std::vector<double> z(H.mk.size(), 0.0);
+            H.mk.set(Species::UX, z); H.mk.set(Species::UY, z); H.mk.set(Species::UZ, z);
+            H.deposit_medium(s.dom, s.comm, *s.medium);
+        }
+        auto emk = [&]() { double k, t, p[3]; H.sums(k, t, p); return gsum(comm, k + t); };
+        s.step();
+        const double e1 = emk(), c1 = H.conv_energy, h1 = H.heat, n1 = H.conv_count;
+        s.step();
+        const double e2 = emk(), c2 = H.conv_energy, h2 = H.heat;
+        const double err = (e2 + (c2 - c1) - (h2 - h1)) / e1 - 1;
+        check("P7c return: the markers left do not cool when their neighbours become particles (energy over the next step)",
+              n1 > 0 && std::abs(err) < 1e-9,
+              fmt("%.0f converted in step 1, %.0f in step 2", n1, H.conv_count - n1) + fmt(", rel. energy change %.1e", err));
+        p7c_step2 = H.conv_count - n1;
+    }
+    // (d) as (c) with return_density_from = all: the threshold on the full n_e (markers + PIC electrons). A converted marker leaves
+    // its electrons at its place, so the full density at its neighbours does not drop: step 2 converts (almost) nothing, while
+    // with the markers alone (c) the surface erodes by another layer. Step 1 converts the markers below 3 n_c that have no PIC
+    // electrons near them (at most as many as in (c)). The energy check of (c) holds as well.
+    {
+        Config c = make(3, "  every = 1\n  force = false\n  pressure = false\n  collisions = false\n  return_density_from = all");
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        {
+            std::vector<double> z(H.mk.size(), 0.0);
+            H.mk.set(Species::UX, z); H.mk.set(Species::UY, z); H.mk.set(Species::UZ, z);
+            H.deposit_medium(s.dom, s.comm, *s.medium);
+        }
+        auto emk = [&]() { double k, t, p[3]; H.sums(k, t, p); return gsum(comm, k + t); };
+        s.step();
+        const double e1 = emk(), c1 = H.conv_energy, h1 = H.heat, n1 = H.conv_count;
+        s.step();
+        const double e2 = emk(), c2 = H.conv_energy, h2 = H.heat, n2 = H.conv_count - n1;
+        const double err = (e2 + (c2 - c1) - (h2 - h1)) / e1 - 1;
+        check("P7d return_density_from = all: no erosion after the first conversion (step 2 converts < 5 % of (c)), energy as (c)",
+              n1 > 0 && n2 < 0.05 * p7c_step2 && std::abs(err) < 1e-9,
+              fmt("%.0f converted in step 1, %.0f in step 2", n1, n2) + fmt(" ((c): %.0f), rel. energy change %.1e", p7c_step2, err));
+    }
 }
 
 // P3: Cart3D, mix (small box)
 void p3(Comm& comm) {
-    write_state("ps_3d.h5", {{"z", -1, 0.1, 21}, {"x", -1, 0.2, 11}, {"y", -1, 0.2, 11}}, false);
+    write_state(comm, "ps_3d.h5", {{"z", -1, 0.1, 21}, {"x", -1, 0.2, 11}, {"y", -1, 0.2, 11}}, false);
     Config c = deck(R"(
 grid { lambda0 = 0.8 um
   nx = 64
@@ -656,6 +715,232 @@ void p5() {
 
 }  // namespace
 
+// P8: hybrid.switch_atoms (cold or neutral dense matter as markers): the file of P6 with Z = 0 for z < 0 (Zbar interpolated
+// linearly to zal(0) between z = -0.1 and 0). Markers wherever n_i >= 0.3 n_c or n_e >= 2 n_c, particles elsewhere (never
+// both); the neutral markers carry Z = 0 and no medium; with return_atoms (default switch_atoms) they stay markers through a
+// marker step although their n_e = 0 is below return_density.
+void p8(Comm& comm) {
+    write_state(comm, "ps_hy0.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false, true);
+    Config c = deck(R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 120
+  ny = 60
+  dx = 0.05 um
+  dy = 0.1 um
+  boundary_x = open
+  t_end = 5 fs }
+numerics { solver = irip
+  shape = 2 }
+plasma_state { file = ps_hy0.h5
+  x_origin = 3 um
+  y_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 2
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 2
+  ppc_y = 2 }
+hybrid { plasma_state = Al
+  element = Al
+  switch_density = 2
+  switch_atoms = 0.3
+  ionization = true
+  ppc_x = 2
+  ppc_y = 2 }
+output { dir = out_plasma_state_hy0
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    const double k0 = 2 * M_PI / 0.8;
+    auto zin = [](double zf) { return zf >= 0 ? zal(zf) : zf <= -0.1 ? 0.0 : zal(0) * (zf + 0.1) / 0.1; };
+    auto inside = [](double zf, double xf) { return !(zf < -2 || zf > 2 || xf < -2 || xf > 2); };
+    auto marker_pt = [&](double zf, double xf) {
+        if (!inside(zf, xf)) return false;
+        const double n = nal(zf, xf);
+        return n >= 0.3 || n * zin(zf) >= 2;
+    };
+    double wrong = 0, npart = 0;
+    for (size_t is = 0; is < 2; ++is) {
+        Species& sp = s.species[is];
+        const auto X = sp.get(Species::X), Y = sp.get(Species::Y);
+        for (size_t p = 0; p < X.size(); ++p) { npart += 1; if (marker_pt(X[p] / k0 - 3, Y[p] / k0 - 3)) wrong += 1; }
+    }
+    Hybrid& H = *s.hybrid;
+    auto neutral_dense = [&]() {
+        const auto X = H.mk.get(Species::X), Y = H.mk.get(Species::Y);
+        double n = 0;
+        for (size_t p = 0; p < X.size(); ++p) {
+            const double zf = X[p] / k0 - 3, xf = Y[p] / k0 - 3;
+            if (zf < -0.2 && inside(zf, xf) && nal(zf, xf) >= 0.33) n += 1;
+        }
+        return gsum(comm, n);
+    };
+    double z0n = 0, zdev = 0;
+    {
+        const auto X = H.mk.get(Species::X), Y = H.mk.get(Species::Y), ZB = H.mk.get(H.szb);
+        for (size_t p = 0; p < X.size(); ++p) {
+            const double zf = X[p] / k0 - 3, xf = Y[p] / k0 - 3;
+            if (!marker_pt(zf, xf)) wrong += 1;
+            if (ZB[p] == 0) z0n += 1;
+            zdev = std::max(zdev, std::abs(ZB[p] - zin(zf)));
+        }
+    }
+    wrong = gsum(comm, wrong); z0n = gsum(comm, z0n); npart = gsum(comm, npart);
+    zdev = comm.allreduce_max(zdev);
+    // the return step directly (as P7): with the threshold 2 n_c on n_e = Z n_i exactly the markers with Z n_i < 2 and n_i < 0.3
+    // (return_atoms = switch_atoms) become particles; the dense neutral ones stay
+    const double nd0 = neutral_dense();
+    const std::vector<double> ns = H.densities(s.dom, s.comm);
+    double want = 0, nd_keep = 0;
+    {
+        const auto ZB = H.mk.get(H.szb);
+        for (size_t p = 0; p < ZB.size(); ++p) {
+            if (ZB[p] * ns[p] < 2 && ns[p] < 0.3) want += 1;
+            if (ZB[p] == 0 && ns[p] >= 0.3) nd_keep += 1;
+        }
+    }
+    want = gsum(comm, want); nd_keep = gsum(comm, nd_keep);
+    const double got = gsum(comm, double(H.to_particles(s.dom, s.comm, s.species[1], s.species[0], ns, 2.0, 0, &ns)));
+    double nd_left = 0;
+    {
+        const auto ZB = H.mk.get(H.szb);
+        for (size_t p = 0; p < ZB.size(); ++p) if (ZB[p] == 0) nd_left += 1;
+    }
+    nd_left = gsum(comm, nd_left);
+    check("P8 hybrid switch_atoms: markers where n_i >= 0.3 or n_e >= 2, particles elsewhere; neutral markers with Z = 0",
+          wrong == 0 && z0n > 0 && npart > 0 && zdev < 1e-9, fmt("on the wrong side %g, neutral markers %.0f", wrong, z0n) + fmt(", Z dev %.1e", zdev));
+    check("P8 hybrid return_atoms: exactly the markers with Z n_i < 2 and n_i < 0.3 become particles; the dense neutral ones stay",
+          nd0 > 0 && nd_keep > 0 && got == want && nd_left >= nd_keep, fmt("converted %.0f (expected %.0f)", got, want) + fmt(", dense neutral kept %.0f", nd_keep));
+}
+
+// P10: two ion species of the file, Al and C, each with its kind of markers (decision 140): block hybrid takes Al, hybrid_ions C
+// takes C. The switch is on the total n_e = Z_Al n_Al + Z_C n_C. Every marker of a kind carries its species' n_i dV and Zbar at
+// its point; particles + markers = the electrons of all points; sum wp^2 dV = sum Z w. Then all markers go back to particles:
+// the Al markers' ions to species Al, the C markers' ions to species C, electrons = sum Z w, momentum kept.
+void p10(Comm& comm) {
+    write_state(comm, "ps_hy10.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    const double sw = 2.0;
+    Config c = deck(R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 120
+  ny = 60
+  dx = 0.05 um
+  dy = 0.1 um
+  boundary_x = open
+  t_end = 0.1 fs }
+numerics { solver = irip
+  shape = 2 }
+plasma_state { file = ps_hy10.h5
+  x_origin = 3 um
+  y_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 2
+  ppc_y = 2 }
+species C { element = C
+  plasma_state = C
+  ppc_x = 2
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 2
+  ppc_y = 2 }
+hybrid { plasma_state = Al
+  element = Al
+  switch_density = 2
+  ppc_x = 2
+  ppc_y = 2 }
+hybrid_ions C { plasma_state = C
+  element = C }
+output { dir = out_plasma_state_hy10
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    const double k0 = 2 * M_PI / 0.8, dv = s.dom.cell_volume() / 4;
+    auto in = [](double zf, double xf) { return !(zf < -2 || zf > 2 || xf < -2 || xf > 2); };
+    auto ne_of = [&](double zf, double xf) { return in(zf, xf) ? nal(zf, xf) * zal(zf) + N_C * Z_C : 0.0; };
+    Hybrid& H = *s.hybrid;
+    const auto X = H.mk.get(Species::X), Y = H.mk.get(Species::Y), W = H.mk.get(Species::W), ZB = H.mk.get(H.szb);
+    const std::vector<int> kd = H.marker_kinds();
+    double hyb = 0, below = 0, dev = 0, nk[2] = {0, 0}, pic = 0, above = 0;
+    for (size_t p = 0; p < W.size(); ++p) {
+        const double zf = X[p] / k0 - 3, xf = Y[p] / k0 - 3;
+        hyb += ZB[p] * W[p];
+        nk[kd[p] ? 1 : 0] += 1;
+        if (ne_of(zf, xf) < sw) below += 1;
+        const double n = kd[p] ? N_C : nal(zf, xf), z = kd[p] ? Z_C : zal(zf);
+        dev = std::max(dev, std::max(std::abs(W[p] / (n * dv) - 1), std::abs(ZB[p] - z)));
+    }
+    {
+        Species& e = s.species[2];
+        const auto EX = e.get(Species::X), EY = e.get(Species::Y), EW = e.get(Species::W);
+        for (size_t p = 0; p < EW.size(); ++p) {
+            pic += EW[p];
+            if (ne_of(EX[p] / k0 - 3, EY[p] / k0 - 3) >= sw) above += 1;
+        }
+    }
+    double want = 0;
+    for (int i = 0; i < 120; ++i)
+        for (int j = 0; j < 60; ++j)
+            for (int b = 0; b < 2; ++b)
+                for (int a = 0; a < 2; ++a) want += ne_of((i + (a + 0.5) / 2) * 0.05 - 3, (j + (b + 0.5) / 2) * 0.1 - 3) * dv;
+    double wsum = 0;
+    {
+        const std::vector<double> w2 = s.medium->wp2[0].host();
+        for (int j = 0; j < s.dom.n[1]; ++j)
+            for (int i = 0; i < s.dom.n[0]; ++i) wsum += w2[s.medium->wp2[0].idx(i, j, 0)] * s.dom.cell_volume();
+    }
+    pic = gsum(comm, pic); hyb = gsum(comm, hyb); above = gsum(comm, above); below = gsum(comm, below); wsum = gsum(comm, wsum);
+    nk[0] = gsum(comm, nk[0]); nk[1] = gsum(comm, nk[1]);
+    dev = comm.allreduce_max(dev);
+    check("P10 two ion kinds: switch on the total n_e; Al and C markers at the same points; each w = n_i dV, Zbar of its species",
+          above == 0 && below == 0 && nk[0] > 0 && nk[0] == nk[1] && dev < 1e-9,
+          fmt("Al markers %.0f, C markers %.0f", nk[0], nk[1]) + fmt(", wrong side %g", above + below) + fmt(", max dev %.2e", dev));
+    check("P10 two ion kinds: particles + markers = the electrons of all points; sum wp^2 dV = sum Z w",
+          std::abs((pic + hyb) / want - 1) < 1e-12 && std::abs(wsum / hyb - 1) < 1e-12,
+          fmt("%.2e", (pic + hyb) / want - 1) + fmt(", %.2e", wsum / hyb - 1));
+    // all back to particles
+    double mw[2] = {0, 0}, mp = 0, mz = 0;
+    {
+        const auto VX = H.mk.get(Species::UX);
+        for (size_t p = 0; p < W.size(); ++p) {
+            mw[kd[p] ? 1 : 0] += W[p];
+            mp += W[p] * (H.kinds[size_t(kd[p])].M + ZB[p]) * VX[p];
+            mz += ZB[p] * W[p];
+        }
+    }
+    Species &al = s.species[0], &cs = s.species[1], &el = s.species[2];
+    const size_t a0 = al.size(), c0 = cs.size(), e0 = el.size();
+    const std::vector<double> ns = H.densities(s.dom, s.comm);
+    H.to_particles(s.dom, s.comm, el, std::vector<Species*>{&al, &cs}, ns, 1000.0, 0);
+    double iw[2] = {0, 0}, ew = 0, pp = 0, iq = 0;
+    for (int k = 0; k < 2; ++k) {
+        Species& sp = k ? cs : al;
+        const auto UX = sp.get(Species::UX), SW = sp.get(Species::W);
+        const auto Z = sp.get_as<int>(sp.zslot);
+        for (size_t p = k ? c0 : a0; p < SW.size(); ++p) { iw[k] += SW[p]; pp += SW[p] * sp.m * UX[p]; iq += Z[p] * SW[p]; }
+    }
+    {
+        const auto UX = el.get(Species::UX), EW = el.get(Species::W);
+        for (size_t p = e0; p < EW.size(); ++p) { ew += EW[p]; pp += EW[p] * el.m * UX[p]; }
+    }
+    double v[10] = {mw[0], mw[1], mp, mz, iw[0], iw[1], ew, pp, iq, double(H.mk.size())};
+    comm.allreduce_sum(v, 10);
+    const double dp = std::abs(v[7] - v[2]) / (std::abs(v[2]) + 1e-300);
+    check("P10 two ion kinds -> particles: Al ions = Al markers, C ions = C markers, electrons = sum Z w = ion charge, p_x kept",
+          v[9] == 0 && std::abs(v[4] / v[0] - 1) < 1e-11 && std::abs(v[5] / v[1] - 1) < 1e-11 && std::abs(v[6] / v[3] - 1) < 1e-11 &&
+          std::abs(v[8] / v[6] - 1) < 1e-11 && dp < 1e-11,
+          fmt("Al %.1e", v[4] / v[0] - 1) + fmt(", C %.1e", v[5] / v[1] - 1) + fmt(", e %.1e", v[6] / v[3] - 1) + fmt(", p_x %.1e", dp));
+}
+
 void test_plasma_state(Comm& comm) {
     int z[2];
     double f[2];
@@ -670,6 +955,8 @@ void test_plasma_state(Comm& comm) {
     p3(comm);
     p6(comm);
     p7(comm);
+    p8(comm);
+    p10(comm);
     if (comm.size == 1) { p4(); p5(); }
 }
 #else

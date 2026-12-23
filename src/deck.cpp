@@ -1,9 +1,11 @@
 #include "deck.hpp"
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include "particle_data.hpp"
 
 static std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
@@ -138,6 +140,35 @@ void Deck::apply_standard_names() {
             double v; std::string unit;
             if ((is >> v) && (is >> unit) && !unit.empty()) rename(b, "charge", "total_charge");
         }
+        // decision 136, the names of the VLPL family: particle.charge (of one particle, e) and particle.mass (with a unit) in a
+        // species block are the existing per-particle charge and mass (m_e); both forms given: an error unless equal
+        if (b.rfind("species ", 0) == 0) {
+            for (const char* k : {"particle.charge", "particle.mass"}) {
+                if (!has(b, k)) continue;
+                if (has(b, "species")) throw std::runtime_error(where(b, k) + ": not with species = " + blocks_[b]["species"] + " (it sets charge and mass)");
+                const bool mass = k[9] == 'm';
+                double v;
+                if (mass) {
+                    std::string err;
+                    v = particle_mass_parse(blocks_[b][k], err);
+                    if (!(v > 0)) throw std::runtime_error(where(b, k) + ": " + err);
+                } else {
+                    v = parse_with_unit(blocks_[b][k], Kind::None, where(b, k));
+                    if (v == 0) throw std::runtime_error(where(b, k) + ": the charge of one particle, not 0");
+                }
+                const char* old = mass ? "mass" : "charge";
+                if (has(b, old)) {
+                    const double o = parse_with_unit(blocks_[b][old], Kind::None, where(b, old));
+                    if (std::abs(o - v) > 1e-12 * std::abs(v))
+                        throw std::runtime_error(where(b, k) + ": differs from " + old + " (two names of one quantity; particle." + old + " is preferred)");
+                    erase(b, old);
+                }
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "%.17g", v);
+                set(b, old, buf, lines_[b][k]);
+                erase(b, k);
+            }
+        }
     }
 }
 
@@ -202,7 +233,7 @@ static const std::map<std::string, std::pair<Kind, double>> units = {
     {"nm", {Kind::Length, 1e-9}}, {"um", {Kind::Length, 1e-6}}, {"\xC2\xB5m", {Kind::Length, 1e-6}},
     {"micron", {Kind::Length, 1e-6}}, {"mm", {Kind::Length, 1e-3}},
     {"cm", {Kind::Length, 1e-2}}, {"m", {Kind::Length, 1.0}},
-    {"as", {Kind::Time, 1e-18}}, {"fs", {Kind::Time, 1e-15}}, {"ps", {Kind::Time, 1e-12}}, {"ns", {Kind::Time, 1e-9}},
+    {"as", {Kind::Time, 1e-18}}, {"fs", {Kind::Time, 1e-15}}, {"ps", {Kind::Time, 1e-12}}, {"ns", {Kind::Time, 1e-9}}, {"us", {Kind::Time, 1e-6}},
     {"s", {Kind::Time, 1.0}},
     {"fC", {Kind::Charge, 1e-15}}, {"pC", {Kind::Charge, 1e-12}}, {"nC", {Kind::Charge, 1e-9}}, {"uC", {Kind::Charge, 1e-6}},
     {"rad", {Kind::Angle, 1.0}}, {"mrad", {Kind::Angle, 1e-3}}, {"urad", {Kind::Angle, 1e-6}},

@@ -55,7 +55,7 @@ Leak leakage(Simulation& sim) {
 //     inside it equals the incident wave to round-off (which also checks the discrete dispersion and polarisation of the
 //     components against the solver itself), and the Gauss law and div B hold inside the tube.
 void test_side(Comm& comm) {
-    const char* path = "side_test_tmp.deck";
+    const std::string path = tmp_deck("side_test_tmp.deck");
     { std::ofstream f(path); f << kSide; }
     struct Case { const char *sv, *ang, *el, *pol, *dur; };
     const Case cases[] = {
@@ -109,7 +109,7 @@ void test_side(Comm& comm) {
 //     0.01 n_c, the cold fluid everywhere (side.fluid = all, decision 63): the fluid current too equals that of the
 //     incident wave (RIP-CC: TE and TM waves of their own k_perp).
 void test_side_ff(Comm& comm) {
-    const char* path = "side_ff_tmp.deck";
+    const std::string path = tmp_deck("side_ff_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n lambda0 = 0.8 um\n nx = 480\n ny = 48\n nz = 48\n dx = 0.05 um\n dy = 0.1 um\n dz = 0.1 um\n"
@@ -198,7 +198,7 @@ void test_side_ff(Comm& comm) {
 //     leakage is now the difference between the particle and the fluid response (deposit, gather, the kinetic edge);
 //     reference: the same with the particles but the incident wave of vacuum and no fluid (decision 61 setup).
 void test_side_plasma(Comm& comm) {
-    const char* path = "side_test_tmp.deck";
+    const std::string path = tmp_deck("side_test_tmp.deck");
     { std::ofstream f(path); f << kSide; }
     struct Case { const char *sv, *ang, *el, *pol, *dur; };
     const Case cases[] = {

@@ -16,6 +16,7 @@ grid {
 }
 
 numerics {
+  shape = 1                    # the default when this benchmark was run (2 since decision 148)
   solver = rip_cc
   pusher = boris
 }

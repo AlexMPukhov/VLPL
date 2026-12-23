@@ -92,7 +92,14 @@ void Simulation::shift_window() {
     if (medium) {                                  // O7: the media state moves too; their charge enters the iRIP entry cell
         shift_window_medium();
         work_.fill(0);
-        medium_add_rho_cart(*medium, dom, work_);  // -div P (P and bP exchanged in x by the shift; y, z guards moved with the data)
+        // -div P takes P(j - 1), P(k - 1): the medium step updates the owned cells only, so the y, z guards that moved with
+        // the data are those of the last output step. Exchanged here (Gauss law 1.6e-3 off with ranks along y without it).
+        if (dom.solver == Solver::IRip) {
+            std::vector<Field*> pf{&medium->P[0], &medium->P[1], &medium->P[2]};
+            if (medium->bound) pf.push_back(&medium->bP);
+            comm.exchange(dom, pf);
+        }
+        medium_add_rho_cart(*medium, dom, work_);
         rhom = &work_;
     }
     if (dom.solver == Solver::IRip) {

@@ -14,8 +14,9 @@ The species is sorted by tile (`src/tiles.*`, tile_start ranges) after every mig
 Reach of one particle. A particle in cell c at t_n moves less than one cell per step: c dt = h_x, and
 the explicit RIP-CC stability needs h_y, h_z > h_x. With the RipCC descriptor its Esirkepov stencil
 then writes only the nodes [c - 2, c + 3] along every axis, for shape 1 and shape 2 (including the rho
-offset 1/2 along x and the current shift of J_x). A tile with cells [a, b) therefore writes
-[a - 2, b + 2]. The implicit `irip` (decision 17) allows h_perp < c dt: a particle can then cross more
+offset 1/2 along x and the current shift of J_x). Shape 3 reaches one node further down along x,
+[c - 3, c + 3] (the box has T + 6 cells along x, origin a - 3; `particles.cpp`). A tile with cells
+[a, b) therefore writes [a - 2, b + 2] (shape 3: [a - 3, b + 2] along x). The implicit `irip` (decision 17) allows h_perp < c dt: a particle can then cross more
 than one cell per step, and `tiled_deposit_safe` (it checks dt <= h along every axis) selects the
 atomic path. A halo of ceil(dt/h) cells would extend the colouring to irip later.
 

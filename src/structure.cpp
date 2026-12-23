@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include "sim.hpp"
 #include "beam_field.hpp"
+#include "particle_data.hpp"
 
 namespace {
 const double CL = 299792458.0, QE = 1.602176634e-19, ME = 9.1093837015e-31;
@@ -139,8 +140,8 @@ void structure_from_deck(const Deck& d, Config& c, double k0) {
     }
 }
 
-// species with file = ... (beam_import.hpp): charge from the file (electrons or positrons), m = m_e, density 0 (no lattice
-// load, nothing enters with the window)
+// species with file = ... (beam_import.hpp): charge and mass from the file (any particle, decision 135; species = <name>:
+// the file must hold it, and it sets the lifetime), density 0 (no lattice load, nothing enters with the window)
 void species_file_from_deck(const Deck& d, const std::string& b, const Config& c, SpeciesConfig& s, double k0) {
     BeamFileConfig& F = s.file;
     F.path = near_deck(d, unquote(d.str(b, "file")));
@@ -161,7 +162,12 @@ void species_file_from_deck(const Deck& d, const std::string& b, const Config& c
     F.charge = d.num(b, "total_charge", Kind::Charge, 0.0);
     F.macroparticles = d.integer(b, "macroparticles", 0);
     F.smoothing = d.num(b, "resample_smoothing", Kind::None, 0.0);
-    s.q = -1; s.m = 1; s.density = 0;
+    if (d.has(b, "species")) {                       // decision 135
+        const NamedParticle* P = find_particle(d.str(b, "species"));
+        if (!P) throw std::runtime_error(b + ".species: unknown particle " + d.str(b, "species") + " (" + particle_names() + ")");
+        F.particle = s.particle = P->name;               // the full name also for mu-, mu+, pi-, pi+
+    }
+    s.q = -1; s.m = 1; s.density = 0;                // the file's values at the load (Simulation::load_file_species)
     for (int a = 0; a < 3; ++a) { s.rmin[a] = -1e300; s.rmax[a] = 1e300; }
     s.self_field = d.flag(b, "self_field", false);
     s.t_start = d.num(b, "t_start", Kind::Time, 0.0) * CL * k0;
@@ -171,7 +177,7 @@ void species_file_from_deck(const Deck& d, const std::string& b, const Config& c
 
 // bunch <name> { ... } (docs/specs/deck_standard.md): a Gaussian bunch without a file, in the coordinates of the
 // beam whatever the geometry of the run: z along the propagation (the x of a Cartesian run), x and y across it.
-//   species = electron | positron, charge (total), energy (kinetic) or gamma, energy_spread (relative rms),
+//   species = electron | positron | muon- | ... (particle_data.hpp, decision 135), charge (total), energy (kinetic) or gamma, energy_spread (relative rms),
 //   sigma_x sigma_y sigma_z, emittance_x emittance_y (normalized rms), z_center (the centroid at t = 0, lab),
 //   x_offset y_offset (from the axis: r = 0 in RZ, the centre of the box in a Cartesian run), macroparticles,
 //   and as for a file beam: self_field, t_start, rigid_until, mobile
@@ -180,13 +186,25 @@ void species_bunch_from_deck(const Deck& d, const std::string& b, const Config& 
     BunchShape& G = F.gen;
     G.on = true;
     F.path = "bunch " + s.name;
-    const std::string kind = d.str(b, "species", "electron");
-    if (kind != "electron" && kind != "positron")
-        throw std::runtime_error(b + ".species: electron or positron (other particles: a species block with charge and mass)");
-    G.sign = kind == "electron" ? -1 : 1;
+    if (d.has(b, "particle.mass")) {                 // decision 136: any particle, the names of the VLPL family
+        if (d.has(b, "species")) throw std::runtime_error(b + ": species or particle.mass + particle.charge, not both");
+        std::string err;
+        G.mass = particle_mass_parse(d.str(b, "particle.mass"), err);
+        if (!(G.mass > 0)) throw std::runtime_error(b + ".particle.mass: " + err);
+        G.sign = d.num(b, "particle.charge", Kind::None, 1.0);   // of one particle (e); `charge` is the total charge of the bunch
+        if (G.sign == 0) throw std::runtime_error(b + ".particle.charge: the charge of one particle, not 0");
+        G.particle = "general particle"; s.particle = "";
+    } else {
+        if (d.has(b, "particle.charge")) throw std::runtime_error(b + ".particle.charge: only with particle.mass (or species)");
+        const std::string kind = d.str(b, "species", "electron");
+        const NamedParticle* P = find_particle(kind);
+        if (!P) throw std::runtime_error(b + ".species: " + particle_names() + " (other particles: particle.mass and particle.charge)");
+        G.sign = P->charge; G.mass = particle_mass_me(*P); G.particle = P->name;
+        s.particle = P->name;
+    }
     G.charge = d.num(b, "charge", Kind::Charge);
     if (d.has(b, "energy") == d.has(b, "gamma")) throw std::runtime_error(b + ": energy (kinetic, with its unit) or gamma (one of them)");
-    G.gamma = d.has(b, "gamma") ? d.num(b, "gamma", Kind::None) : 1 + d.num(b, "energy", Kind::Energy) / 0.51099895000;
+    G.gamma = d.has(b, "gamma") ? d.num(b, "gamma", Kind::None) : 1 + d.num(b, "energy", Kind::Energy) / (0.51099895000 * G.mass);
     G.de = d.num(b, "energy_spread", Kind::None, 0.0);
     // the beam's (z, x, y) are the run's (x, y, z)
     G.sigma[0] = d.num(b, "sigma_z", Kind::Length) * k0;
@@ -205,7 +223,7 @@ void species_bunch_from_deck(const Deck& d, const std::string& b, const Config& 
     else { F.y_center = 0.5 * c.N[1] * c.h[1]; F.z_center = 0.5 * c.N[2] * c.h[2]; }
     F.y_offset = d.num(b, "x_offset", Kind::Length, 0.0) * k0;
     F.z_offset = d.num(b, "y_offset", Kind::Length, 0.0) * k0;
-    s.q = G.sign; s.m = 1; s.density = 0;
+    s.q = G.sign; s.m = G.mass; s.density = 0;
     for (int a = 0; a < 3; ++a) { s.rmin[a] = -1e300; s.rmax[a] = 1e300; }
     s.self_field = d.flag(b, "self_field", false);
     s.t_start = d.num(b, "t_start", Kind::Time, 0.0) * CL * k0;
@@ -314,10 +332,10 @@ void Simulation::load_file_species(size_t i) {
             sums.add(B);
             take(B);
         }
-        sc.q = sc.file.gen.sign;
+        sc.q = sc.file.gen.sign; sc.m = sc.file.gen.mass;
         sc.u0[0] = sums.mean_ux();
-        M = sums.result(cfg.lambda0);
-        source = std::string("the bunch block (generated, ") + (sc.q < 0 ? "electrons" : "positrons") + ")";
+        M = sums.result(cfg.lambda0, sc.q, sc.m);
+        source = "the bunch block (generated, " + sc.file.gen.particle + ")";
     } else {
         BeamFileSource S(sc.file, cfg.lambda0, cfg.seed + 977 * i);   // reads the file in portions
         const double centre[3] = {sc.file.x_center, sc.file.y_center + sc.file.y_offset, sc.file.z_center + sc.file.z_offset};
@@ -327,12 +345,12 @@ void Simulation::load_file_species(size_t i) {
             sums.add(B);
             take(B);
         }
-        sc.q = S.sign;
+        sc.q = S.sign; sc.m = S.mass;
         sc.u0[0] = sums.mean_ux();
-        M = sums.result(cfg.lambda0);
+        M = sums.result(cfg.lambda0, sc.q, sc.m);
         source = sc.file.path + " (" + S.format + ", species " + S.species + ", iteration " + std::to_string(S.iteration) + ")";
     }
-    species[i].q = sc.q;
+    species[i].q = sc.q; species[i].m = sc.m;
     if (comm.rank == 0)
         std::printf("  species %s: %ld particles of %s: Q = %.6g pC, E = %.6g MeV, dE/E = %.4g,\n"
                     "    centroid %s = %.6g %.6g %.6g um, sigma %s = %.6g %.6g %.6g um, eps_n %s = %.6g %.6g um\n",

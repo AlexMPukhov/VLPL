@@ -66,6 +66,28 @@ public:
     Field wp2[3], w02[3], nu[3], J[3], P[3];
     Field u[3], jt[3];           // scratch: the medium current of the iterate, the total current (particles + medium)
     Field sx, sy, gx, gy;        // scratch of the solve: the iterate as fields, G(iterate)
+    // the filtered medium (decision 137, variant 2b; hybrid markers with the implicit mover and filter_passes > 0): the field
+    // step sees T u, the medium feels T^t Et (T: the binomial current filter, filter.hpp). The transverse u_y, u_z then couple
+    // non-locally to their own Et and join the unknowns of the solve: su (iterate), gu (G of it); et: Et0 - dt/2 T su, then
+    // T^t of it; uf: T u; fw: the filter's work array; rf: scratch of the filtered charge
+    int filt = 0;
+    Field su[2], gu[2], et[3], uf[3], fw, rf;
+    void set_filter(const Domain& d, int passes);
+    // hybrid.motional (decision 138): the medium moves with the markers. mv[3 b + a]: component a of the markers' mass-weighted
+    // velocity V at the position of current b (set by Hybrid::deposit_medium); per field step (medium_motional, from B^n and P^n):
+    // me[b] = (V x B)_b, the motional field added to the medium's drive (the Drude electrons feel E + V x B), and mj[a], the
+    // convective current -d_b (V_a P_b), the adjoint of the force's (P . grad) E stencil; it enters the field step and P.
+    bool mot = false;
+    int mform = 1;                // 1: charge form (R = rho V at the charges, V the mass mean of the current nodes around it), 0: dipole form
+    Field mv[9], me[3], mj[3], mg[3], mm[3];   // mm[b]: the markers' mass at the position of current b
+    void set_motional(const Domain& d);
+    // numerics.medium_theta (docs/specs/stiff_medium.md, decision 145): the theta-scheme of the medium on both sides of the coupling,
+    // the field sees u = theta J^{n+1} + (1 - theta) J^n and J is driven by E^{n+theta}; 1/2 = Crank-Nicolson (bit for bit as
+    // before, the exact energy identity), theta -> 1 damps the unresolved plasma oscillation (|g| ~ 1 / (omega_p dt) at theta = 1).
+    // theta < 0: auto, per cell theta = 1/2 + 1/2 r / (1 + r), r = (omega_p dt / theta_a0)^2. The extra dissipation (theta - 1/2)
+    // [(J^{n+1} - J^n)^2 / wp2 - dt u dE] is added to `dissipated`; xq holds it per cell and volume (heat of the hybrid markers).
+    double theta = 0.5, theta_a0 = 10;
+    Field xq[3];
     double dissipated = 0;       // energy dissipated by nu since the start (summed over the ranks)
     double tol = 1e-10;          // relative residual of the linear solve (relative to max(|G(0)|, 1e-4 fnorm))
     double fnorm = 0;            // the norm of the whole field state of the step (set by the caller): a floor of the residual scale
@@ -116,10 +138,40 @@ struct MediumOps {
 void medium_solve(Medium& M, const Domain& d, Comm& comm, const MediumOps& ops, const Field& X0, const Field& Y0, double t);
 
 // Cart3D: u and jt = Jext + u from the box averages Exs, Bxs and the fields at t_n (owned cells; jt not exchanged).
+// The filtered medium (M.filt > 0, decision 137 variant 2b): Et0 - dt/2 T su on the transverse components, T^t of it, u from that,
+// gu = (u_y, u_z), jt = Jext + T u (owned cells; jt not exchanged). Not with model = bound.
+void medium_current_cart_filtered(Medium& M, const Domain& d, Comm& comm, const FV Ey, const FV Ez, const FV By, const FV Bz,
+                                  const FV Jx, const FV Jy, const FV Jz, const FV Exs, const FV Bxs);
+// decision 138: me and mj of the step from the old B and P (before the solve)
+void medium_motional(Medium& M, const Domain& d, Comm& comm, const FV Bx, const FV By, const FV Bz);
 void medium_current_cart(Medium& M, const Domain& d, const FV Ey, const FV Ez, const FV By, const FV Bz, const FV Jx,
-                         const FV Jy, const FV Jz, const FV Exs, const FV Bxs);
-// Commit after the step: J <- 2 u - J, P <- P + dt u, the dissipated energy (weights: RZ volumes, else dV).
+                         const FV Jy, const FV Jz, const FV Exs, const FV Bxs, const FV Ex0);   // Ex0 = Ex^n (theta != 1/2)
+// Commit after the step: J <- (u - (1 - theta) J) / theta (2 u - J for Crank-Nicolson), P <- P + dt u, the dissipated energy
+// (weights: RZ volumes, else dV).
 void medium_commit(Medium& M, const Domain& d, Comm& comm, const std::vector<double>* weights = nullptr);
+void medium_theta_alloc(Medium& M, const Domain& d);   // decision 145: xq
+
+// decision 145: theta of a cell (th > 0 fixed, th < 0 auto: 1/2 + 1/2 r / (1 + r), r = wp2 dt^2 / a0^2)
+HD inline double medium_theta_cell(double th, double a0, double w, double D) {
+    if (th > 0) return th;
+    const double r = w * D * D / (a0 * a0);
+    return 0.5 + 0.5 * r / (1 + r);
+}
+// The medium current u of one component with theta (not for Crank-Nicolson, which keeps its own arithmetic): (u - J) / theta =
+// dt (wp2 E^{n+theta} - w02 P^{n+1/2} - nu u), E^{n+theta} = 2 theta Et - (2 theta - 1) E0 with Et the work field of the closure and E0
+// the old field at the current. x (kap = 0): Et = mu_t Ex, E0 = Ex^n (exact). y, z (kap = 1): Et = Et0 - dt/2 u (Et0 without the
+// own current), E0 the mean of the two old E nodes along x around the current.
+HD inline double medium_u_theta(double th, double D, double w, double o, double n, double J, double P, double E, double E0, double kap) {
+    if (w == 0.0) return 0.0;
+    const double ith = 1.0 / th;
+    return (ith * J + D * w * (2 * th * E - (2 * th - 1) * E0) - D * o * P) / (ith + D * n + 0.5 * D * D * o + kap * th * D * D * w);
+}
+// The coupling part of the extra dissipation per cell and volume, D u (Et - E^{n+theta}) = (2 theta - 1) D u (E0 - Et), Et = E - kap D u / 2;
+// commit adds (theta - 1/2) dJ^2 / wp2 (exact: W + K + dissipated stays constant)
+HD inline double medium_theta_coupling(double th, double D, double w, double u, double E, double E0, double kap) {
+    if (w == 0.0) return 0.0;
+    return (2 * th - 1) * D * u * (E0 - (E - 0.5 * kap * D * u));
+}
 // The medium charge -div P added to rho (Cart3D, the RIP-CC Gauss stencil at (i+1/2, j, k)).
 void medium_add_rho_cart(const Medium& M, const Domain& d, Field& rho);
 
@@ -133,7 +185,7 @@ void medium_bound_commit(Medium& M, const Domain& d, Comm& comm);
 // RZ (src/medium_rz.cpp): u and jt per mode from the box means Exs = Ez*, Bxs = Bz* and the fields at t_n (all modes, owned cells)
 struct RadialView;
 void medium_current_rz(Medium& M, const Domain& d, const RadialView g, int modes, const FV Er, const FV Ep, const FV Br,
-                       const FV Bp, const FV Jz, const FV Jr, const FV Jp, const FV Exs, const FV Bxs);
+                       const FV Bp, const FV Jz, const FV Jr, const FV Jp, const FV Exs, const FV Bxs, const FV Ez0);   // Ez0 = Ez^n (theta)
 // RZ: the medium charge -div P per mode added to rho (the Gauss stencil of FieldsRZ::div_e at the J positions)
 void medium_add_rho_rz(const Medium& M, const Domain& d, const RadialView g, int modes, Field& rho);
 // RZ, model = bound (medium_rz_bound.cpp): set up the atoms (n_phi angles, n_a at the Jr positions in bn), the atom current of the

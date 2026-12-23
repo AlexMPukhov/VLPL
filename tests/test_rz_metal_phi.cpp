@@ -287,7 +287,7 @@ void stability(Comm& comm) {
 // P5. Deck path: hot plasma in a pipe with four corrugated ridges (modes 0..4, RIP-CC, shapes 1 and 2): Gauss law and div B
 //     at round-off off the metal surface, particles absorbed by the metal; iRIP rejected.
 void plasma(Comm& comm) {
-    const char* path = "rz_metal_phi_test_tmp.deck";
+    const std::string path = tmp_deck("rz_metal_phi_test_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 5\n lambda0 = 1 um\n nz = 40\n nr = 24\n dz = 0.012 um\n dr = 0.06 um\n"
@@ -338,7 +338,7 @@ void plasma(Comm& comm) {
         why = "accepted as a medium";
     } catch (const std::exception& e) { why = e.what(); rejected = why.find("z and r only") != std::string::npos; }
     check("rz metal_phi: the metal block with iRIP: a function of phi rejected (axisymmetric: a medium, decision 124)", rejected, why.substr(0, 120));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 
 // Dielectric blocks with the block metal (decision 100, generic: the lines solved on the 2M - 1 angles, Alexander 2026-11-24)

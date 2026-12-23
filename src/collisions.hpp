@@ -52,6 +52,12 @@ void collisions_register(Simulation& s);
 void collisions_add_operators(Simulation& s);
 // One collision step now (all blocks, whatever the step; tests). Needs collisions_add_operators and the pipeline setup.
 void collisions_apply(Simulation& s);
+class Species;
+// ids of the particles that have none (attribute "id" = 0): a hash of (index, position), taken at the load position, so that the
+// random numbers and the order within a cell do not depend on the ranks. The operator (setup and Inject stage) does it for all
+// species with an id: the collisions with the hybrid markers.
+void assign_ids(Species& sp, int index);
+std::unique_ptr<Operator> make_ids_operator();
 // dir/collisions.txt at the cadence of diag.txt (collective): per block the pairs, the mean s and Coulomb log, and the
 // change of the kinetic energy by the collisions (0 to round-off with equal weights).
 void collisions_diagnostics(Simulation& s, bool root);

@@ -1,9 +1,13 @@
 #include "env.hpp"
 #include "comm.hpp"
 #include "prof.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <set>
+#include <thread>
 #include <stdexcept>
 #include <string>
 
@@ -49,6 +53,24 @@ void Comm::stage(size_t cnt) {
     hcap_ = cnt;
 }
 
+void Comm::error_exit() {
+#ifdef RIP_MPI
+    if (size < 2) return;
+    MPI_Request req;
+    MPI_Ibarrier(MPI_COMM_WORLD, &req);
+    int done = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!done && since(t0) < 30) {
+        MPI_Test(&req, &done, MPI_STATUS_IGNORE);
+        if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (done) return;
+    std::fprintf(stderr, "error (rank %d): the other ranks did not stop with this error; all ranks are aborted\n", rank);
+    std::fflush(stderr);
+    MPI_Abort(MPI_COMM_WORLD, 2);
+#endif
+}
+
 void Comm::finalize() {
 #if RIP_GPU
     if (hsb_) { cudaFreeHost(hsb_); cudaFreeHost(hrb_); }
@@ -62,11 +84,81 @@ void Comm::finalize() {
 #endif
 }
 
+// the smallest rank along axis a has N / dims cells; guards are copied from owned cells only along periodic or split
+// axes (else they are zeroed), so there it needs at least the guard width (the same answer on every rank)
+static bool too_small(const Domain& d, const int dm[3], int a) {
+    return d.N[a] / dm[a] < d.gw(a) && (d.periodic[a] || dm[a] > 1);
+}
+
+#ifdef RIP_MPI
+// The ranks per axis when the balanced choice of MPI_Dims_create leaves an axis with fewer cells per rank than the
+// guard width (thin boxes): the factorisation of the rank count that keeps the fixed want[a] > 0, leaves every axis
+// wide enough and cuts the smallest faces (sum over the axes of (dims - 1) x the area across). A decomposition that
+// worked before is not changed. false: none fits.
+static bool fitting_dims(const Domain& d, const int want[3], int size, int dm[3]) {
+    double best = -1;
+    const double vol = double(d.N[0]) * d.N[1] * d.N[2];
+    for (int a = 1; a <= size; ++a) {
+        if (size % a || (want[0] > 0 && a != want[0])) continue;
+        for (int b = 1; b <= size / a; ++b) {
+            if ((size / a) % b || (want[1] > 0 && b != want[1])) continue;
+            const int t[3] = {a, b, size / a / b};
+            if (want[2] > 0 && t[2] != want[2]) continue;
+            bool ok = true;
+            double cost = 0;
+            for (int k = 0; k < 3; ++k) {
+                ok = ok && !too_small(d, t, k) && d.N[k] >= t[k];
+                cost += (t[k] - 1) * vol / d.N[k];
+            }
+            if (ok && (best < 0 || cost < best)) { best = cost; dm[0] = t[0]; dm[1] = t[1]; dm[2] = t[2]; }
+        }
+    }
+    return best >= 0;
+}
+#endif
+
+#ifdef RIP_MPI
+// A warning of the decomposition: kept in Comm::notes on every rank, printed by rank 0 of the world, each text once per
+// run (the tests build many boxes).
+static void warn_once(const std::string& s) {
+    static std::set<std::string> said;
+    int r = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &r);
+    if (r == 0 && said.insert(s).second) std::fprintf(stderr, "warning: %s\n", s.c_str());
+}
+
+static std::string dims_str(const int dm[3]) {
+    return std::to_string(dm[0]) + " x " + std::to_string(dm[1]) + " x " + std::to_string(dm[2]);
+}
+#endif
+
 void Comm::decompose(Domain& d, const int want[3]) {
 #ifdef RIP_MPI
+    notes.clear();
     int dm[3] = {want[0], want[1], want[2]}, per[3];
     for (int a = 0; a < 3; ++a) per[a] = d.periodic[a] ? 1 : 0;
+    const int fixed = std::max(want[0], 1) * std::max(want[1], 1) * std::max(want[2], 1);
+    if (want[0] < 0 || want[1] < 0 || want[2] < 0 || size % fixed)   // MPI_Dims_create would abort the run
+        throw DecomposeError("ranks per axis " + std::to_string(want[0]) + " x " + std::to_string(want[1]) + " x " +
+                             std::to_string(want[2]) + " (0 = free) do not fit " + std::to_string(size) + " ranks");
     MPI_Dims_create(size, 3, dm);
+    if (too_small(d, dm, 0) || too_small(d, dm, 1) || too_small(d, dm, 2)) {
+        int fit[3] = {1, 1, 1};
+        if (fitting_dims(d, want, size, fit)) {                                             // else the check below throws
+            int a = 0;
+            while (!too_small(d, dm, a)) ++a;
+            notes.push_back(
+            "ranks per axis " + dims_str(fit) + " instead of the balanced " + dims_str(dm) + " (axis " +
+                std::to_string(a) + ": " + std::to_string(d.N[a] / dm[a]) + " cells per rank, guard width " +
+                std::to_string(d.gw(a)) + "); set grid.mpi_x, mpi_y, mpi_z to choose");
+            warn_once(notes.back());
+            for (int k = 0; k < 3; ++k) dm[k] = fit[k];
+        }
+    }
+    // a new topology for every decomposition (the tests build many boxes): the old communicators are freed
+    if (row_x_ != MPI_COMM_NULL) MPI_Comm_free(&row_x_);
+    if (plane_yz_ != MPI_COMM_NULL) MPI_Comm_free(&plane_yz_);
+    if (cart_ != MPI_COMM_NULL) MPI_Comm_free(&cart_);
     MPI_Cart_create(MPI_COMM_WORLD, 3, dm, per, 0, &cart_);
     MPI_Comm_rank(cart_, &rank);
     MPI_Cart_coords(cart_, rank, 3, coords);
@@ -88,11 +180,21 @@ void Comm::decompose(Domain& d, const int want[3]) {
         const int base = d.N[a] / dims[a], rem = d.N[a] % dims[a], c = coords[a];
         d.n[a] = base + (c < rem ? 1 : 0);
         d.off[a] = c * base + (c < rem ? c : rem);
-        // guards are copied from owned cells only along periodic or split axes (else they are zeroed)
-        if (d.n[a] < d.gw(a) && (d.periodic[a] || dims[a] > 1))
-            throw std::runtime_error("axis " + std::to_string(a) + ": " + std::to_string(d.n[a]) +
-                                     " local cells, at least " + std::to_string(d.ng) + " (guard width) needed");
+        if (too_small(d, dims, a))                     // decided by the smallest rank: every rank throws alike
+            throw DecomposeError("axis " + std::to_string(a) + ": " + std::to_string(base) + " local cells on " +
+                                 std::to_string(dims[a]) + " ranks, at least " + std::to_string(d.ng) +
+                                 " (guard width) needed");
     }
+#ifdef RIP_MPI
+    // thin ranks work: a rank with fewer than 2 x the guard width along a split axis copies more guard cells than it owns
+    for (int a = 0; a < 3; ++a)
+        if (dims[a] > 1 && d.N[a] / dims[a] < 2 * d.gw(a)) {
+            notes.push_back("axis " + std::to_string(a) + ": " + std::to_string(d.N[a] / dims[a]) + " cells per rank on " +
+                            std::to_string(dims[a]) + " ranks, fewer than twice the guard width " + std::to_string(d.gw(a)) +
+                            ": the guard exchange outweighs the work; fewer ranks along this axis run faster");
+            warn_once(notes.back());
+        }
+#endif
 }
 
 void Comm::sendrecv(const void* sbuf, size_t sbytes, int dest, void* rbuf, size_t rbytes, int src, int tag) {
@@ -140,6 +242,35 @@ void Comm::allgather_x(const double* send, int n, double* recv) {
 #else
     for (int q = 0; q < n; ++q) recv[q] = send[q];
 #endif
+}
+
+#ifdef RIP_MPI
+MPI_Comm Comm::plane_yz() {
+    if (plane_yz_ == MPI_COMM_NULL) {
+        int keep[3] = {0, 1, 1};
+        MPI_Cart_sub(cart_, keep, &plane_yz_);           // the ranks of this x slab, ranked by coords[1] dims[2] + coords[2]
+    }
+    return plane_yz_;
+}
+#endif
+
+void Comm::allgather_yz(const int* send, int n, int* recv) {
+#ifdef RIP_MPI
+    MPI_Allgather(send, n, MPI_INT, recv, n, MPI_INT, plane_yz());
+#else
+    for (int q = 0; q < n; ++q) recv[q] = send[q];
+#endif
+}
+
+void Comm::alltoallv_yz(const double* send, const int* scnt, const int* sdsp, double* recv, const int* rcnt, const int* rdsp) {
+    const auto t0 = std::chrono::steady_clock::now();
+#ifdef RIP_MPI
+    MPI_Alltoallv(send, scnt, sdsp, MPI_DOUBLE, recv, rcnt, rdsp, MPI_DOUBLE, plane_yz());
+#else
+    for (int q = 0; q < rcnt[0]; ++q) recv[rdsp[0] + q] = send[sdsp[0] + q];
+    (void)scnt;
+#endif
+    t_a2a += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void Comm::bcast(std::string& s) {

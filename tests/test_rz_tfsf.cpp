@@ -10,7 +10,7 @@
 
 namespace {
 Config deck_config(const std::string& text, const std::vector<std::string>& ov) {
-    const char* path = "rz_tfsf_test_tmp.deck";
+    const std::string path = tmp_deck("rz_tfsf_test_tmp.deck");
     { std::ofstream f(path); f << text; }
     Deck dk = Deck::read(path);
     for (const std::string& o : ov) dk.override_from(o);

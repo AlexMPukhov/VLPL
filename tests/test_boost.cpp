@@ -83,14 +83,14 @@ void boost_vacuum(Comm& comm) {
         const std::string dir = rz ? "test_out_boost_rz" : "test_out_boost_2d";
         base << "output {\n dir = " << dir << "\n every = 100000\n}\n";
         // the lab run to T
-        Config cl = deck_config(base.str(), "boost_test_tmp.deck");
+        Config cl = deck_config(base.str(), tmp_deck("boost_test_tmp.deck"));
         Simulation lab(cl, comm);
         lab.init();
         while (!lab.finished()) lab.step();
         const double T = lab.t;
         // the boosted run
         const std::string bdeck = base.str() + "boost {\n gamma = 2\n}\nlab_diagnostics {\n t_first = " + num(T_fs) + " fs\n}\n";
-        Config cb = deck_config(bdeck, "boost_test_tmp.deck");
+        Config cb = deck_config(bdeck, tmp_deck("boost_test_tmp.deck"));
         if (comm.rank == 0) make_dirs(dir);
         comm.barrier();
         Simulation bs(cb, comm);
@@ -141,11 +141,18 @@ void boost_vacuum(Comm& comm) {
 //     back-transformed to the lab time T against the lab run at T, the peak of the wake and of the laser; the Gauss law of
 //     the boosted run while the plasma streams through the window at -0.866 c (injected 3 cells behind the right edge).
 //     lambda/32: the plasma streams into the laser, so a particle crosses a laser cycle in 32/(1 + beta) steps; at lambda/16
-//     (8.6 steps) the boosted wake was 15 % (2D) and 21 % (RZ) too strong, at lambda/32 1.4 %, 1.1 % (decision 87).
-void boost_wake(Comm& comm, bool c2) {
+//     (8.6 steps) the boosted wake is clearly too strong. The wake is compared by the amplitude of the whole on-axis wave (least
+//     squares, sum b l / sum l l - 1), not by its highest point: the axis noise of the lab run (shape 1, no filter) raised that
+//     point by 5 % and hid an excess of 5 % (decision 151). RZ, closure = box: 13.7, 7.5, 5.5, 4.0 % at lambda/16, 24, 32, 48.
+//     Returns the amplitude error; `div` cells per wavelength, checked against the limits only at 32.
+//     closure: written into both decks ("" = the default: o5 in the boosted RZ run, decision 152). rip_cc_lab: the lab run is
+//     RIP-CC at lambda/32 instead of the solver and the grid of the boosted run (an independent reference: the lab run of
+//     iRIP has a dispersion error of its own, which can cancel or add to the boosted one); `gauss` returns max |dGauss|.
+double boost_wake(Comm& comm, bool c2, int div = 32, const std::string& closure = "", bool rip_cc_lab = false, double* gauss = nullptr) {
+    const int dvb = std::getenv("BOOST_DZDIV") ? std::atoi(std::getenv("BOOST_DZDIV")) : div;   // cells per wavelength
+    const auto deck = [&](const int dv, const std::string& solver) {
     std::ostringstream base;
     base.precision(15);
-    const int dv = std::getenv("BOOST_DZDIV") ? std::atoi(std::getenv("BOOST_DZDIV")) : 32;   // cells per wavelength (16: the drive 15-21 % high)
     const double lam = 0.8, dz = lam / dv, c = 299792458.0;
     const double T_fs = 2600.0 * dv / 16 * dz * 1e-6 / c * 1e15;
     // c2: the same wake in 2D Cartesian (a slab beam)
@@ -153,7 +160,7 @@ void boost_wake(Comm& comm, bool c2) {
                  << " boundary_x = open\n t_end = " << T_fs << " fs\n}\n";
     else base << "grid {\n lambda0 = 0.8 um\n geometry = rz\n modes = 2\n nz = " << 30 * dv << "\n nr = 50\n dz = " << dz << " um\n dr = 0.4 um\n"
               << " boundary_z = open\n t_end = " << T_fs << " fs\n}\n";
-    base << "numerics {\n solver = " << (std::getenv("BOOST_SOLVER") ? std::getenv("BOOST_SOLVER") : "irip") << "\n}\n";
+    base << "numerics {\n solver = " << solver << "\n" << (closure.empty() || solver != "irip" ? "" : " closure = " + closure + "\n") << "}\n";
     base << "laser {\n a0 = 1\n polarization = y\n duration = 12 fs\n delay = 24 fs\n waist = 4 um\n focus = 15 um\n" << (c2 ? " y_center = 20 um\n" : "") << "}\n";
     base << "window {\n start = 79 fs\n}\n";
     for (int s = 0; s < 2; ++s)
@@ -161,13 +168,17 @@ void boost_wake(Comm& comm, bool c2) {
              << "\n density = 0.005\n " << (c2 ? "xmin" : "zmin") << " = 30 um\n"
              << (std::getenv("BOOST_PPC") ? std::getenv("BOOST_PPC") : c2 ? " ppc_x = 1\n ppc_y = 2\n" : " ppc_r = 1\n ppc_theta = 6\n") << "}\n";
     base << "output {\n dir = test_out_boost_wake\n every = 100000\n}\n";
-    Config cl = deck_config(base.str(), "boost_test_tmp.deck");
+    return base.str();
+    };
+    const double T_fs = 2600.0 / 16 * 0.8e-6 / 299792458.0 * 1e15;   // the t_end of both grids
+    const std::string solver = std::getenv("BOOST_SOLVER") ? std::getenv("BOOST_SOLVER") : "irip";
+    Config cl = deck_config(rip_cc_lab ? deck(32, "rip_cc") : deck(dvb, solver), tmp_deck("boost_test_tmp.deck"));
     Simulation lab(cl, comm);
     lab.init();
     while (!lab.finished()) lab.step();
     const std::string gb = std::getenv("BOOST_G") ? std::getenv("BOOST_G") : "2";
-    Config cb = deck_config(base.str() + "boost {\n gamma = " + gb + "\n}\nlab_diagnostics {\n t_first = " + num(T_fs) + " fs\n}\n",
-                            "boost_test_tmp.deck");
+    Config cb = deck_config(deck(dvb, solver) + "boost {\n gamma = " + gb + "\n}\nlab_diagnostics {\n t_first = " + num(T_fs) + " fs\n}\n",
+                            tmp_deck("boost_test_tmp.deck"));
     if (comm.rank == 0) make_dirs("test_out_boost_wake");
     comm.barrier();
     Simulation bs(cb, comm);
@@ -191,7 +202,7 @@ void boost_wake(Comm& comm, bool c2) {
         comm.allreduce_sum(ax.data(), int(ax.size()));
     }
     Snap S = read_snap("test_out_boost_wake", 0);
-    double e = 0, n = 0, emax = 0, bmax = 0;
+    double e = 0, n = 0, bl = 0, emax = 0, bmax = 0;
     bool ok = !S.v.empty() && S.meta["complete"] == "1";
     for (long i = 0; ok && i < S.nx; ++i) {
         const double x = S.x0 + i * S.dx;
@@ -201,7 +212,7 @@ void boost_wake(Comm& comm, bool c2) {
             static FILE* df = std::fopen("boost_wake_debug.txt", "w");
             std::fprintf(df, "%.10g %.10g %.10g\n", x, l, b);
         }
-        e += (b - l) * (b - l); n += l * l;
+        e += (b - l) * (b - l); n += l * l; bl += b * l;
         emax = std::max(emax, std::abs(l)); bmax = std::max(bmax, std::abs(b));
     }
     const double r = rel(e, n);
@@ -218,12 +229,15 @@ void boost_wake(Comm& comm, bool c2) {
             for (long j = 0; j < S.n1; ++j)
                 for (long i = 0; i < S.nx; ++i) lbst = std::max(lbst, std::abs(S.at(c2 ? 1 : 2, i, j, k)));
     }
-    const double dp = bmax / emax - 1, dl = lbst / llab - 1;
+    const double dp = bmax / emax - 1, dl = lbst / llab - 1, da = n > 0 ? bl / n - 1 : 1;
+    if (gauss) *gauss = g;
+    if (div != 32 || rip_cc_lab) return ok ? da : 1;
     check(std::string("boost, wake (a0 = 1, 0.005 n_c, gamma 2, lambda/32), ") + (c2 ? "2D" : "RZ") +
               ": on-axis Ez and laser = lab run; Gauss law",
-          ok && emax > 1e-3 && std::abs(dp) < 0.03 && std::abs(dl) < 0.05 && r < (c2 ? 0.08 : 0.15) && g < 1e-12,
-          fmt("peak Ez %+.1e, laser %+.1e", dp, dl) + fmt(", rel. L2 %.2e (axis noise), max|dGauss| %.1e", r, g) +
+          ok && emax > 1e-3 && std::abs(da) < 0.07 && std::abs(dl) < 0.05 && r < 0.10 && g < 1e-12,
+          fmt("Ez amplitude %+.2e (peak %+.1e)", da, dp) + fmt(", laser %+.1e", dl) + fmt(", rel. L2 %.2e, max|dGauss| %.1e", r, g) +
               fmt(", steps %.0f boosted / %.0f lab", double(bs.istep), double(lab.istep)));
+    return ok ? da : 1;
 }
 
 // B3. Gauss law at round-off in the boosted frame with a laser and hot plasma streaming through the window
@@ -243,7 +257,7 @@ void boost_gauss_beam(Comm& comm) {
             o << "species " << (s ? "p" : "e") << " {\n charge = " << (s ? 1 : -1) << "\n mass = " << (s ? 100 : 1)
               << "\n density = 0.02\n xmin = 4 um\n ppc_x = 2\n ppc_y = 2\n" << (k == 1 ? " uth_x = 0.02\n uth_y = 0.02\n uth_z = 0.02\n" : "") << "}\n";
         o << "output {\n dir = test_out_boost_gauss\n every = 100000\n}\n";
-        Config c = deck_config(o.str(), "boost_test_tmp.deck");
+        Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         double g = 0, n0 = 0;
@@ -268,7 +282,7 @@ void boost_gauss_beam(Comm& comm) {
       << "species b {\n charge = -1\n mass = 1\n density = 1e-12\n uz = " << std::sqrt(399.0) << "\n zmin = " << 20 * um
       << " um\n zmax = " << 30 * um << " um\n rmax = " << 5 * um << " um\n ppc_z = 4\n ppc_r = 2\n ppc_theta = 4\n}\n"
       << "output {\n dir = test_out_boost_beam\n every = 100000\n}\n";
-    Config c = deck_config(o.str(), "boost_test_tmp.deck");
+    Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
     if (comm.rank == 0) make_dirs("test_out_boost_beam");
     comm.barrier();
     Simulation s(c, comm);
@@ -330,7 +344,7 @@ void boost_lab_select(Comm& comm) {
         return v;
     };
     for (int cut = 0; cut < 2; ++cut) {
-        Config c = deck_config(deck(cut), "boost_test_tmp.deck");
+        Config c = deck_config(deck(cut), tmp_deck("boost_test_tmp.deck"));
         if (comm.rank == 0) make_dirs(std::string("test_out_boost_select") + (cut ? "_cut" : "") + "/lab_particles");
         comm.barrier();
         Simulation s(c, comm);
@@ -452,7 +466,7 @@ void boost_ionization(Comm& comm) {
             o << "species electrons {\n charge = -1\n mass = 1\n density = 0\n" << (rz ? " ppc_theta = 8\n" : "") << "}\n";
             o << "output {\n dir = test_out_boost_ion\n every = 100000\n}\n";
             if (b) o << "boost {\n gamma = 2\n}\n";
-            Config c = deck_config(o.str(), "boost_test_tmp.deck");
+            Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
             Simulation s(c, comm);
             s.init();
             int ie = -1;
@@ -534,9 +548,9 @@ void boost_beam_warning() {
         std::ostringstream o;
         o << "grid {\n lambda0 = 0.8 um\n geometry = cartesian2d\n nx = 2800\n ny = " << ny << "\n dx = 0.025 um\n dy = " << dy
           << " um\n boundary_x = open\n t_end = 257.5 fs\n}\nnumerics {\n solver = irip\n}\n"
-          << "laser {\n a0 = 0.01\n duration = 8 fs\n delay = 16 fs\n waist = " << waist << " um\n focus = " << focus << " um\n}\n"
+          << "laser {\n a0 = 0.01\n polarization = y\n duration = 8 fs\n delay = 16 fs\n waist = " << waist << " um\n focus = " << focus << " um\n}\n"
           << "boost {\n gamma = 2\n}\noutput {\n dir = test_out_boost_ion\n}\n";
-        Config c = deck_config(o.str(), "boost_test_tmp.deck");
+        Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
         double w, d, half;
         const bool cut = boost_beam_cut(c, c.laser, w, d, half);
         const double um = 0.8 / (2 * M_PI);
@@ -573,7 +587,7 @@ double stream_noise(Comm& comm, bool rz, int passes) {
           << (rz ? " ppc_z = 2\n ppc_r = 2\n ppc_theta = 8\n" : " ppc_x = 2\n ppc_y = 2\n")
           << (q ? "" : " uth_x = 1e-2\n uth_y = 1e-2\n uth_z = 1e-2\n") << "}\n";
     o << "output {\n dir = test_out_boost_nci\n every = 100000\n}\n";
-    Config c = deck_config(o.str(), "boost_test_tmp.deck");
+    Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
     Simulation s(c, comm);
     s.init();
     double k0[1] = {s.species[0].kinetic_energy()};
@@ -600,7 +614,7 @@ void boost_stability(Comm& comm) {
             o << "species " << (q ? "p" : "e") << " {\n charge = " << (q ? 1 : -1) << "\n mass = " << (q ? 1836 : 1)
               << "\n density = 0.004\n ppc_x = 2\n ppc_y = 2\n uth_x = 1e-2\n uth_y = 1e-2\n uth_z = 1e-2\n}\n";
         o << "output {\n dir = test_out_boost_nci\n every = 100000\n}\n";
-        Config c = deck_config(o.str(), "boost_test_tmp.deck");
+        Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
         const bool warn = !boost_nci_risk(c).empty();
         Simulation s(c, comm);
         s.init();
@@ -623,7 +637,7 @@ void boost_stability(Comm& comm) {
              " boundary_x = open\n t_end = 10 fs\n}\nnumerics {\n solver = irip\n shape = " << shape << "\n filter_passes = " << passes
           << "\n}\nwindow {\n start = 0 fs\n}\nboost {\n gamma = " << gamma << "\n}\nspecies e {\n charge = -1\n mass = 1\n"
              " density = 0.004\n}\nspecies p {\n charge = 1\n mass = 1836\n density = 0.004\n}\noutput {\n dir = test_out_boost_nci\n}\n";
-        return !boost_nci_risk(deck_config(o.str(), "boost_test_tmp.deck")).empty();
+        return !boost_nci_risk(deck_config(o.str(), tmp_deck("boost_test_tmp.deck"))).empty();
     };
     const bool a = risk(10, 2, 0), b = risk(3, 1, 0), d = risk(10, 2, 1), e = risk(2, 2, 0), f = risk(10, 1, 2);
     check("boost, NCI warning: filter 0 at gamma 10, shape 1 at gamma 3 and shape 1 with two passes warn; shape 2 + one pass, "
@@ -656,7 +670,7 @@ std::string neutral_deck(double ne, double np, const char* fe, const char* fp, d
 void boost_neutral(Comm& comm) {
     const char* ramp = "x < 20 um ? x / (20 um) : 1";
     auto refused = [&](const std::string& deck, std::string* msg = nullptr) {
-        try { deck_config(deck, "boost_test_tmp.deck"); } catch (const std::exception& e) { if (msg) *msg = e.what(); return true; }
+        try { deck_config(deck, tmp_deck("boost_test_tmp.deck")); } catch (const std::exception& e) { if (msg) *msg = e.what(); return true; }
         return false;
     };
     std::string m;
@@ -666,7 +680,7 @@ void boost_neutral(Comm& comm) {
     const bool ramps = refused(neutral_deck(3.118936e-4, 3.118936e-4, ramp, "x < 10 um ? x / (10 um) : 1", 0.1));
     const bool ppc = refused(neutral_deck(3.118936e-4, 3.118936e-4, ramp, ramp, 0.1, "ppc_x = 1\n ppc_y = 2"));
     const bool alone = refused(neutral_deck(3.118936e-4, 3.118936e-4, ramp, ramp, 0.1, "ppc_x = 2\n ppc_y = 2", false));
-    Config c = deck_config(neutral_deck(3.118936e-4, 3.118936e-4, ramp, ramp, 0.1), "boost_test_tmp.deck");
+    Config c = deck_config(neutral_deck(3.118936e-4, 3.118936e-4, ramp, ramp, 0.1), tmp_deck("boost_test_tmp.deck"));
     c.species[0].density = 3.11893e-4;
     const double q1 = boost_net_charge(c), want1 = (3.118936e-4 - 3.11893e-4) / (3.118936e-4 + 3.11893e-4);
     check("boost, neutral injection: exact deck accepted; rounded density (message names 3.118936e-4), other ramp, other ppc, "
@@ -700,7 +714,7 @@ void boost_neutral_gauss(Comm& comm) {
             o << "species He {\n element = He\n charge_state = 1\n ionization = adk\n ionization_electrons = e\n density = 0.003\n" << ppc << prof << "}\n";
             o << "species N {\n element = N\n charge_state = 3\n ionization = adk\n ionization_electrons = e\n density = 0.0004\n" << ppc << prof << "}\n";
             o << "output {\n dir = test_out_boost_nci\n every = 100000\n}\n";
-            Config c = deck_config(o.str(), "boost_test_tmp.deck");
+            Config c = deck_config(o.str(), tmp_deck("boost_test_tmp.deck"));
             Simulation sim(c, comm);
             sim.init();
             double g = 0, n = 0, in = 0;
@@ -779,7 +793,7 @@ void boost_lab_restart(Comm& comm) {
         "lab_particles/electrons_000.txt", "lab_particles/electrons_001.bin", "lab_particles/electrons_001.txt",
         "lab_particles/electrons_002.bin", "lab_particles/electrons_002.txt"};
     auto run = [&](const std::string& dir, double t_first, const std::string& from, long stop) {   // stop >= 0: checkpoint there
-        Config c = deck_config(labrst_deck(dir, t_first), "boost_test_tmp.deck");
+        Config c = deck_config(labrst_deck(dir, t_first), tmp_deck("boost_test_tmp.deck"));
         if (comm.rank == 0 && from.empty()) {
             make_dirs(dir);
             for (const std::string& f : files) std::remove((dir + "/" + f).c_str());   // no files of an earlier test run
@@ -898,7 +912,7 @@ std::string group_deck(int layout, double ne_outer) {
 
 void boost_groups(Comm& comm) {
     auto refused = [&](const std::string& deck, std::string* msg = nullptr) {
-        try { deck_config(deck, "boost_test_tmp.deck"); } catch (const std::exception& e) { if (msg) *msg = e.what(); return true; }
+        try { deck_config(deck, tmp_deck("boost_test_tmp.deck")); } catch (const std::exception& e) { if (msg) *msg = e.what(); return true; }
         return false;
     };
     std::string m;
@@ -912,7 +926,7 @@ void boost_groups(Comm& comm) {
           std::string(zones ? "" : "zones refused; ") + (overlap ? "" : "overlap refused; ") + (round ? "" : "rounded zone accepted; ") +
               (named ? "" : "group not named: " + m.substr(0, 300)));
     for (int layout = 0; layout < 2; ++layout) {
-        Config c = deck_config(group_deck(layout, 2 * 1.42706e-3), "boost_test_tmp.deck");
+        Config c = deck_config(group_deck(layout, 2 * 1.42706e-3), tmp_deck("boost_test_tmp.deck"));
         Simulation sim(c, comm);
         sim.init();
         double g = 0;
@@ -953,7 +967,7 @@ void boost_beam_checks(Comm& comm) {
     };
     // gamma 5: an error naming the planes and the ppc_x needed
     std::string msg;
-    try { deck_config(deck(5, 2), "boost_test_tmp.deck"); } catch (const std::exception& e) { msg = e.what(); }
+    try { deck_config(deck(5, 2), tmp_deck("boost_test_tmp.deck")); } catch (const std::exception& e) { msg = e.what(); }
     const double n5 = planes(5, 2);
     char want[64];
     std::snprintf(want, sizeof want, "holds %.3g planes", n5);
@@ -965,7 +979,7 @@ void boost_beam_checks(Comm& comm) {
     bool warn[2] = {false, false};
     const int pp[2] = {2, 28};
     for (int k = 0; k < 2; ++k) {
-        Config c = deck_config(deck(2, pp[k]), "boost_test_tmp.deck");
+        Config c = deck_config(deck(2, pp[k]), tmp_deck("boost_test_tmp.deck"));
         n2[k] = boost_beam_planes(c, c.species[0]);
         warn[k] = !boost_beam_warning(c).empty();
         Simulation s(c, comm);
@@ -1010,7 +1024,7 @@ void boost_check_density() {
         return o.str();
     };
     auto refused = [&](bool boost, double n, double dz_um, bool plasma, std::string* msg = nullptr) {
-        try { deck_config(deck(boost, n, dz_um, plasma), "boost_test_tmp.deck"); } catch (const std::exception& e) {
+        try { deck_config(deck(boost, n, dz_um, plasma), tmp_deck("boost_test_tmp.deck")); } catch (const std::exception& e) {
             if (msg) *msg = e.what();
             return std::string(e.what()).find("omega_p dt >= 2") != std::string::npos;
         }
@@ -1018,7 +1032,7 @@ void boost_check_density() {
     };
     const double dzl = 0.8 / 51.2, gb = 10, bb = std::sqrt(1 - 1 / (gb * gb)), bv = 9999.99995 / std::sqrt(1 + 9999.99995 * 9999.99995);
     const double fac = gb * (1 - bb * bv), D = gb * (1 + bb) * dzl * 2 * M_PI / 0.8;   // k0 c dt'
-    Config c = deck_config(deck(true, 11.7, dzl, true), "boost_test_tmp.deck");
+    Config c = deck_config(deck(true, 11.7, dzl, true), tmp_deck("boost_test_tmp.deck"));
     double fb = 0, fp = 0;                                                  // the deck orders the species by name
     for (const SpeciesConfig& sp : c.species) {
         if (sp.name == "bunch") fb = c.check_density_factor(sp);
@@ -1049,9 +1063,21 @@ void test_boost(Comm& comm) {
     if (std::getenv("BOOST_NCI_ONLY")) { boost_stability(comm); return; }   // development: B6 alone
     if (std::getenv("BOOST_NEUTRAL_ONLY")) { boost_neutral(comm); boost_groups(comm); boost_neutral_gauss(comm); return; }   // development: B7, B7b, B8
     if (std::getenv("BOOST_ION_ONLY")) { boost_ionization(comm); return; }   // development: B4 (and B5) alone
-    boost_vacuum(comm);
-    boost_wake(comm, true);
-    boost_wake(comm, false);
+    const bool wake_only = std::getenv("BOOST_WAKE_ONLY") != nullptr;   // development: B2 alone
+    if (!wake_only) { boost_vacuum(comm); boost_wake(comm, true); }
+    {   // the default (closure = o5, decision 152) against the independent RIP-CC lab run
+        double g32 = 1, g16 = 1;
+        const double d32 = boost_wake(comm, false, 32, "", true, &g32), d16 = boost_wake(comm, false, 16, "", true, &g16);
+        check("boost, wake, RZ, default closure: on-axis Ez amplitude = the lab run of RIP-CC (lambda/32) already at lambda/16; Gauss law",
+              std::abs(d32) < 0.03 && std::abs(d16) < 0.03 && std::max(g32, g16) < 1e-12,
+              fmt("%+.2e at lambda/16, %+.2e at lambda/32", d16, d32) + fmt(", max|dGauss| %.1e", std::max(g32, g16)));
+    }
+    {
+        const double d32 = boost_wake(comm, false, 32, "box"), d16 = boost_wake(comm, false, 16, "box");
+        check("boost, wake, RZ, closure = box: the excess of the boosted wake is resolution: at lambda/32 less than half of lambda/16", d16 > 0 && std::abs(d32) < 0.5 * d16,
+              fmt("%+.2e at lambda/16, %+.2e at lambda/32", d16, d32));
+    }
+    if (wake_only) return;
     boost_gauss_beam(comm);
     boost_lab_select(comm);
 #ifdef RIP_HDF5

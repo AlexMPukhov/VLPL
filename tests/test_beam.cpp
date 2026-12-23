@@ -102,6 +102,7 @@ static void beam_vacuum(Comm& comm) {
         Config c = beam_config(128, 32, 50.0, "(sqrt((y-4)^2 + (z-4)^2) < 2.4) * gauss(x - 3, 0.5) * gauss(sqrt((y-4)^2 + (z-4)^2), 0.6)",
                                -1e300, 1e300);
         c.species[0].self_field = sf;
+        c.mpi[0] = 1;                                     // ranks across (y, z): the shifted comparison stays on the rank
         c.t_end = 60 * c.h[0];
         c.check();
         Simulation sim(c, comm);
@@ -109,17 +110,18 @@ static void beam_vacuum(Comm& comm) {
         if (sf) e0 = sim.fields->ey.host();               // the steady near field, reference for both runs
         const int i0 = 30;
         double m0 = 0, g = 0, r = 0;
-        for (int k = 0; k < 32; ++k)
-            for (int j = 0; j < 32; ++j)
+        for (int k = 0; k < sim.dom.n[2]; ++k)
+            for (int j = 0; j < sim.dom.n[1]; ++j)
                 for (int i = i0 - 8; i <= i0 + 8; ++i) m0 = std::max(m0, std::abs(e0[sim.fields->ey.idx(i, j, k)]));
         while (!sim.finished()) { sim.step(); g = std::max(g, sim.gauss_drift()); }
         const std::vector<double> e = sim.fields->ey.host();
         const int n = int(sim.istep);
         double d = 0;
-        for (int k = 0; k < 32; ++k)
-            for (int j = 0; j < 32; ++j)
+        for (int k = 0; k < sim.dom.n[2]; ++k)
+            for (int j = 0; j < sim.dom.n[1]; ++j)
                 for (int i = i0 - 8; i <= i0 + 8; ++i)
                     d = std::max(d, std::abs(e[sim.fields->ey.idx(i + n, j, k)] - e0[sim.fields->ey.idx(i, j, k)]));
+        m0 = comm.allreduce_max(m0); d = comm.allreduce_max(d);
         double gg;
         gauss_now(sim, gg, r);
         if (sf)
@@ -170,7 +172,7 @@ static void beam_delayed(Comm& comm) {
     while (!sim.finished()) {
         sim.step();
         g = std::max(g, sim.gauss_drift());
-        const long nb = long(sim.species[2].size());
+        const long nb = long(sum_ranks(comm, double(sim.species[2].size())));   // the beam may cross ranks
         if (sim.t < 16 - 0.5 * c.h[0] && nb > 0) early = true;
         if (n_at < 0 && nb > 0) n_at = nb;
         n_end = nb;
@@ -245,6 +247,8 @@ static void beam_solvers(Comm& comm) {
                                -1e300, 1e300);
         c.periodic[0] = cs.px;
         c.solver = cs.s;
+        if (comm.size > 1 && cs.s == Solver::IRip) continue;   // iRIP splits x only, the shifted comparison would cross ranks
+        c.mpi[0] = 1;                                                // ranks across (y, z): the comparison stays on the rank
         const int sub = cs.s == Solver::Yee ? 2 : 1;                     // steps per cell
         if (cs.s == Solver::Yee) c.cfl = 0.5 * std::sqrt(1 + 2 * (c.h[0] / c.h[1]) * (c.h[0] / c.h[1]));
         c.t_end = 1e9;
@@ -274,14 +278,14 @@ static void beam_solvers(Comm& comm) {
         const std::vector<double> e0 = sim.fields->ey.host();
         const int i0 = 30, n = 60;
         double m0 = 0, g = 0;
-        for (int k = 0; k < 32; ++k)
-            for (int j = 0; j < 32; ++j)
+        for (int k = 0; k < sim.dom.n[2]; ++k)
+            for (int j = 0; j < sim.dom.n[1]; ++j)
                 for (int i = i0 - 8; i <= i0 + 8; ++i) m0 = std::max(m0, std::abs(e0[sim.fields->ey.idx(i, j, k)]));
         for (int s = 0; s < sub * n; ++s) { sim.step(); g = std::max(g, sim.gauss_drift()); }
         const std::vector<double> e = sim.fields->ey.host();
         double d = 0;
-        for (int k = 0; k < 32; ++k)
-            for (int j = 0; j < 32; ++j)
+        for (int k = 0; k < sim.dom.n[2]; ++k)
+            for (int j = 0; j < sim.dom.n[1]; ++j)
                 for (int i = i0 - 8; i <= i0 + 8; ++i)
                     d = std::max(d, std::abs(e[sim.fields->ey.idx(i + n, j, k)] - e0[sim.fields->ey.idx(i, j, k)]));
         m0 = comm.allreduce_max(m0); d = comm.allreduce_max(d);

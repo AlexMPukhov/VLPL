@@ -18,7 +18,6 @@ without a message, a wrong result of a shipped example), report it to the user a
 | `unstable at the peak density: omega_p dt = ...`, `unstable: omega_p dt >= 2` | the plasma frequency is not resolved in time | smaller dx (dt = dx / c); lower density; `numerics.mover = implicit`; or a `medium` block for an optically thick target |
 | `the laser enters through an open x boundary` | laser without `grid.boundary_x = open` (RZ `grid.boundary_z`) | set it; with `grid.boundary_x = absorbing` use `laser.tfsf_x` |
 | `window.start must be >= 2 laser.delay` | the window would move before the pulse is in | raise `window.start` (and lengthen the box so that the pulse is still inside) |
-| `numerics.solver = irip: ranks along x only` | MPI decomposition across y or z with the implicit solver | `grid.mpi_y = 1`, `grid.mpi_z = 1` (or leave all three automatic) |
 | `metal ...: numerics.solver = rip_cc only`, `rings ...: rip_cc only`, `dielectric: numerics.solver = rip_cc only` | embedded bodies need the explicit solver | `numerics.solver = rip_cc` with cells that satisfy its condition; for optical media with the implicit solver use `medium` |
 | `output.openpmd_every ... need a build with HDF5`, `the checkpoint block needs a build with HDF5` | the executable was built without HDF5 | rebuild with HDF5 (skill vlpl-setup) or remove the key |
 | `geometry = rz: no slices; field output: output.openpmd_every` | `output.slice_every` in RZ | use `output.openpmd_every`, `output.axis_every`, `output.plane_z` |
@@ -62,5 +61,4 @@ without a message, a wrong result of a shipped example), report it to the user a
 | wake too strong in a boosted run | lab cells too coarse (lambda0 / 16) | lambda0 / 32 |
 | trapped charge differs between resolutions | injection is sensitive to noise and resolution | converge it (cells halved, particles doubled) before quoting a charge |
 | run much slower than estimated | plasma filled the window after the smoke run; implicit solver with ny, nz not powers of two; openPMD output every few steps | estimate after filling; powers of two; fewer dumps |
-| MPI run stops at the start with the implicit solver | ranks across y or z | `grid.mpi_y=1 grid.mpi_z=1` |
 | results differ between two runs at the 1e-12 level | thread or rank order of the sums | expected (round-off); larger differences: report |

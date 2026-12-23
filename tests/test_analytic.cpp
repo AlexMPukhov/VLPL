@@ -20,9 +20,9 @@
 #include "fsutil.hpp"
 
 namespace {
-Config deck_config(const std::string& text, const char* path) {
+Config deck_config(const std::string& text, const std::string& path) {
     make_dirs("an_tmp_out");
-    if (FILE* f = std::fopen(path, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+    if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     Deck dk = Deck::read(path);
     dk.apply_standard_names();
     return Config::from_deck(dk);
@@ -47,7 +47,7 @@ void a1_formula(Comm& comm) {
         "output {\n dir = an_tmp_out\n}\n";
     // t_peak = 12 fs + 5 um / c = 12 + 16.67820476 fs
     auto with = [&](const char* lon) { std::string t = base; t.replace(t.find("LONG"), 4, lon); return t; };
-    Config c = deck_config(with("longitudinal = true"), "an_tmp.deck");
+    Config c = deck_config(with("longitudinal = true"), tmp_deck("an_tmp.deck"));
     set_analytic_lasers(c.analytic, c.dt());
     const double k0 = 2 * M_PI / c.lambda0, tscale = 299792458.0 * k0;
     double emax = 0, peak = 0;
@@ -67,7 +67,7 @@ void a1_formula(Comm& comm) {
     // div E by central differences at off-axis points near the focus, with and without the longitudinal components
     double dv[2] = {0, 0};
     for (int lon = 0; lon < 2; ++lon) {
-        Config cl = deck_config(with(lon ? "longitudinal = true" : "longitudinal = false"), "an_tmp.deck");
+        Config cl = deck_config(with(lon ? "longitudinal = true" : "longitudinal = false"), tmp_deck("an_tmp.deck"));
         set_analytic_lasers(cl.analytic, cl.dt());
         const double h = 1e-3;
         double m = 0, scale = 0;
@@ -102,7 +102,7 @@ std::string rz_deck(int nz, bool grid_laser, bool analytic, bool gas, double a0,
     std::snprintf(b, sizeof b,
         "grid {\n geometry = rz\n modes = 2\n lambda0 = 0.8 um\n nz = %d\n nr = 120\n dz = %.10g um\n dr = 0.1 um\n boundary_z = open\n"
         " boundary_r = absorbing\n r_absorber_cells = 8\n t_end = 75 fs\n}\n"
-        "numerics {\n solver = irip\n seed = 3\n}\n"
+        "numerics {\n solver = irip\n shape = 1\n seed = 3\n}\n"
         "%s%s%s"
         "output {\n dir = %s\n every = 100000\n}\n",
         nz, 24.0 / nz,
@@ -122,12 +122,12 @@ std::string rz_deck(int nz, bool grid_laser, bool analytic, bool gas, double a0,
 void a2_grid_vs_analytic(Comm& comm) {
     // (a) fields: the grid laser at t = 60 fs (peak at the focus) against the analytic pulse at the same time
     {
-        Config c = deck_config(rz_deck(960, true, false, false, 0.05, "an_tmp_out"), "an_tmp.deck");
+        Config c = deck_config(rz_deck(960, true, false, false, 0.05, "an_tmp_out"), tmp_deck("an_tmp.deck"));
         c.t_end = 60e-15 * 299792458.0 * 2 * M_PI / c.lambda0;
         Simulation s(c, comm);
         s.init();
         while (!s.finished()) s.step();
-        Config ca = deck_config(rz_deck(960, false, true, false, 0.05, "an_tmp_out"), "an_tmp.deck");
+        Config ca = deck_config(rz_deck(960, false, true, false, 0.05, "an_tmp_out"), tmp_deck("an_tmp.deck"));
         set_analytic_lasers(ca.analytic, ca.dt());
         const double k0 = 2 * M_PI / c.lambda0;
         // E of the grid against the analytic pulse at the time t + shift (diagnostic scan of the shift over [-dt, dt])
@@ -174,7 +174,7 @@ void a2_grid_vs_analytic(Comm& comm) {
     }
     // (b) ionization yield of dilute hydrogen at the focus
     auto yield = [&](int nz, bool grid, bool an) {
-        Config c = deck_config(rz_deck(nz, grid, an, true, 0.010, "an_tmp_out"), "an_tmp.deck");
+        Config c = deck_config(rz_deck(nz, grid, an, true, 0.010, "an_tmp_out"), tmp_deck("an_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         while (!s.finished()) s.step();
@@ -215,7 +215,7 @@ void a3_drift(Comm& comm) {
             " density = 1e-8\n ymin = 0.4 um\n ymax = 0.6 um\n ppc_x = 4\n ppc_z = 4\n mobile = false\n}\n"
             "species electrons {\n charge = -1\n mass = 1\n density = 0\n}\n"
             "output {\n dir = an_tmp_out\n every = 100000\n}\n", a0, sub);
-        Config c = deck_config(b, "an_tmp.deck");
+        Config c = deck_config(b, tmp_deck("an_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         while (!s.finished()) s.step();
@@ -260,7 +260,7 @@ void a4_bunching(Comm& comm) {
         "species e {\n charge = -1\n mass = 1\n density = 1e-3\n density_function = 1 + 0.4 * cos(2 * pi * x / (0.4 um))\n ppc_x = 16\n mobile = false\n}\n"
         "bunching {\n species = e\n wavelengths = 0.4 um, 0.8 um, 0.2 um\n every = 1\n}\n"
         "output {\n dir = an_tmp_out\n every = 1\n}\n";
-    Config c = deck_config(d, "an_tmp.deck");
+    Config c = deck_config(d, tmp_deck("an_tmp.deck"));
     Simulation s(c, comm);
     s.init();
     s.step();
@@ -285,7 +285,7 @@ void a5_deck(Comm&) {
     auto fails = [](const std::string& extra) {
         const std::string d = "grid {\n lambda0 = 0.8 um\n nx = 8\n ny = 4\n nz = 4\n dx = 0.1 um\n dy = 0.2 um\n dz = 0.2 um\n t_end = 1 fs\n}\n"
                               "analytic_laser {\n wavelength = 0.4 um\n a0 = 0.1\n waist = 1 um\n x_focus = 0.4 um\n duration = 5 fs\n t_peak = 10 fs\n" + extra + "}\n";
-        try { deck_config(d, "an_tmp.deck"); } catch (const std::exception& e) { std::printf("    A5: %s\n", e.what()); return true; }
+        try { deck_config(d, tmp_deck("an_tmp.deck")); } catch (const std::exception& e) { std::printf("    A5: %s\n", e.what()); return true; }
         return false;
     };
     check("A5 polarization parallel to direction refused", fails(" direction = y\n polarization = -y\n"), "");

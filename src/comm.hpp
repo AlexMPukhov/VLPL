@@ -9,12 +9,17 @@
 #pragma once
 #include <cstddef>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "grid.hpp"
 #ifdef RIP_MPI
 #include <mpi.h>
 #endif
+
+// A box that cannot be split over the ranks (too few cells per rank, or ranks per axis that do not fit the rank count):
+// thrown by Comm::decompose on every rank alike, so that a caller may catch it without a hang.
+struct DecomposeError : std::runtime_error { using std::runtime_error::runtime_error; };
 
 class Comm {
 public:
@@ -23,10 +28,16 @@ public:
     int nbr[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};   // left/right neighbour per axis, -1 = none
     int device = -1, local_rank = 0;                    // GPU of this rank (GPU build)
     bool cuda_aware = false;                            // MPI on device pointers (GPU build, VLPL_CUDA_AWARE=1)
+    std::vector<std::string> notes;                     // warnings of the last decompose, on every rank (rank 0 prints each once)
 
     void init(int* argc, char*** argv);
     void finalize();
-    // Builds the Cartesian topology (want[a] = 0: let MPI choose) and fills the local part of d.
+    // After an error on this rank (main): if every rank failed alike (a deck error) it returns, and finalize follows; if
+    // the others are still running (an error found on some ranks only) it waits up to 30 s, then MPI_Abort ends all ranks
+    // (finalize alone would wait for them for ever).
+    void error_exit();
+    // Builds the Cartesian topology (want[a] = 0: let MPI choose; if its choice leaves an axis thinner than the guard
+    // width, the fitting factorisation with the smallest cut faces) and fills the local part of d. DecomposeError if none fits.
     void decompose(Domain& d, const int want[3]);
 
     // Guard cells: copy owned edge layers into the neighbours' guards (open edges: guards set to 0)
@@ -54,6 +65,12 @@ public:
     void allgather(const double* send, int n, double* recv);
     // the same within the row of ranks along x (equal coords[1], coords[2]), in the order of coords[0] (dims[0] * n values)
     void allgather_x(const double* send, int n, double* recv);
+    // Among the Q = dims[1] dims[2] ranks of one x slab (equal coords[0]), in the order coords[1] dims[2] + coords[2] (the
+    // transposes of the iRIP solve, src/ysplit.hpp): n ints of every rank of the slab into recv (Q * n); and the all-to-all
+    // of doubles (counts and displacements per rank of the slab, in doubles). t_a2a: the time in alltoallv_yz.
+    void allgather_yz(const int* send, int n, int* recv);
+    void alltoallv_yz(const double* send, const int* scnt, const int* sdsp, double* recv, const int* rcnt, const int* rdsp);
+    double t_a2a = 0;
     double allreduce_max(double v);
     void bcast(std::string& s);                         // rank 0's string to every rank
     void barrier();
@@ -62,6 +79,8 @@ private:
 #ifdef RIP_MPI
     MPI_Comm cart_ = MPI_COMM_NULL;
     MPI_Comm row_x_ = MPI_COMM_NULL;        // allgather_x (made on first use)
+    MPI_Comm plane_yz_ = MPI_COMM_NULL;     // allgather_yz, alltoallv_yz (made on first use)
+    MPI_Comm plane_yz();
 #endif
     Buf<double> dsb_, drb_;                 // device pack buffers, two slabs (one per direction) each
     double* hsb_ = nullptr;                 // pinned host staging (GPU build), 2 x hcap_ doubles each

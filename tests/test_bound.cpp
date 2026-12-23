@@ -38,8 +38,8 @@ Domain bdom(Comm& comm, int nx, int ny, double hx, double hy, bool px) {
     comm.decompose(d, want);
     return d;
 }
-Config deck_config(const std::string& text, const char* path) {
-    if (FILE* f = std::fopen(path, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+Config deck_config(const std::string& text, const std::string& path) {
+    if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     Deck dk = Deck::read(path);
     return Config::from_deck(dk);
 }
@@ -245,12 +245,12 @@ static void bound_deck_gauss(Comm& comm) {
         "numerics {\n solver = irip\n}\n"
         "medium rb {\n model = bound\n atom = Rb\n density = 1.742e17 cm^-3\n polarization = y\n}\n"
         "output {\n dir = medium_tmp_out\n}\n";
-    Config c = deck_config(base, "bound_tmp.deck");
+    Config c = deck_config(base, tmp_deck("bound_tmp.deck"));
     const MediumConfig& m = c.media.at(0);
     const bool parsed = m.bound && m.lines == 2 && m.axis == 1 && std::abs(m.density / 1.0005e-4 - 1) < 2e-3 &&
                         std::abs(m.bw[0] - 800 / 794.979) < 1e-9 && std::abs(m.bd[1] - 2.4394) < 1e-3;
     int rejected = 0;
-    Deck dk = Deck::read("bound_tmp.deck");
+    Deck dk = Deck::read(tmp_deck("bound_tmp.deck"));
     for (const char* o : {"medium rb.resonance=2", "medium rb.atom=Cs", "medium rb.polarization=r", "grid.geometry=rz"}) {
         Deck x = dk;
         x.override_from(o);
@@ -269,7 +269,7 @@ static void bound_deck_gauss(Comm& comm) {
             "medium rb {\n model = bound\n atom = Rb\n density = 0.05\n polarization = y\n profile = x > 0.2 um && x < 0.5 um\n}\n"
             "medium glass {\n model = lorentz\n density = 4\n resonance = 2\n profile = x > 0.3 um && y < 0.15 um\n}\n"
             "output {\n dir = medium_tmp_out\n}\n";
-        Config cc = deck_config(t, "bound_tmp.deck");
+        Config cc = deck_config(t, tmp_deck("bound_tmp.deck"));
         Simulation sim(cc, comm);
         sim.init();
         auto total = [&] {
@@ -300,7 +300,7 @@ static void bound_deck_gauss(Comm& comm) {
         check(std::string("medium bound: Gauss law with particles, atoms and a Lorentz layer, 3D, ") +
                   (implicit ? "implicit mover (W + K conserved)" : "explicit mover"), ok, info);
     }
-    if (comm.rank == 0) std::remove("bound_tmp.deck");
+    std::remove(tmp_deck("bound_tmp.deck").c_str());
 }
 
 // B5. Rabi flopping on the grid: a thin layer (n_a = 1e-10 n_c, no effect on the pulse) of resonant two-level atoms (w = 1, a =
@@ -565,7 +565,7 @@ output {
  dir = medium_tmp_out
 }
 )";
-    Config c = deck_config(t, "bound_tmp.deck");
+    Config c = deck_config(t, tmp_deck("bound_tmp.deck"));
     Simulation sim(c, comm);
     sim.init();
     {                                                                // the pulse in the periodic box (x_b = 3 um, envelope 1.2 um)
@@ -629,7 +629,7 @@ output {
           g < 1e-12 && book < 1e-12 && frac > 0.05 && frac <= 1 && dev < 1e-9 && we > 0,
           fmt("ionized %.3f of the atoms", frac) + fmt(", emitted %.3e", we) + fmt(" + waiting %.2e", acc) + fmt(" = ionized to %.1e", book) +
               fmt("; Gauss %.1e", g) + fmt("; W + K + K_atoms + dissipated %.1e", dev) + fmt(" (dissipated %.2e E0)", sim.medium->dissipated / e0));
-    if (comm.rank == 0) std::remove("bound_tmp.deck");
+    std::remove(tmp_deck("bound_tmp.deck").c_str());
 }
 
 // B9. RZ (medium_rz_bound.cpp): (a) the energy identity with random fields in modes 0..2 (amplitude 2e-3: Rabi frequencies of the
@@ -835,7 +835,7 @@ output {
  dir = medium_tmp_out
 }
 )";
-        Config c = deck_config(t, "bound_tmp.deck");
+        Config c = deck_config(t, tmp_deck("bound_tmp.deck"));
         Simulation sim(c, comm);
         sim.init();
         double gd = 0;
@@ -865,7 +865,7 @@ output {
               gd < 1e-12 && book < 1e-12 && v[0] > 0 && sim.medium->stats.newton_unconverged == 0,
               fmt("Gauss %.1e", gd) + fmt(", ionized %.3e", ion) + fmt(" = emitted %.3e", v[0]) + fmt(" + waiting %.2e", v[1]) +
                   fmt(" to %.1e", book) + fmt("; outer iterations %.2f per step", double(sim.medium->stats.newton) / sim.medium->stats.newton_steps));
-        if (comm.rank == 0) std::remove("bound_tmp.deck");
+        std::remove(tmp_deck("bound_tmp.deck").c_str());
     }
 }
 
@@ -893,7 +893,7 @@ WinRun win_run(Comm& comm, bool rz, bool window) {
             "medium glass {\n model = lorentz\n density = 4\n resonance = 3\n profile = z > 7.5 um && z < 8 um && r < 1 um\n}\n";
     if (window) t += "window {\n start = 0 fs\n velocity = 1\n}\n";
     t += "output {\n dir = medium_tmp_out\n}\n";
-    Config c = deck_config(t, "bound_tmp.deck");
+    Config c = deck_config(t, tmp_deck("bound_tmp.deck"));
     Simulation sim(c, comm);
     sim.init();
     const Domain& d = sim.dom;
@@ -943,7 +943,7 @@ WinRun win_run(Comm& comm, bool rz, bool window) {
         r.pm = M.P[1].host();
         r.np = M.nphi;
     }
-    if (comm.rank == 0) std::remove("bound_tmp.deck");
+    std::remove(tmp_deck("bound_tmp.deck").c_str());
     return r;
 }
 }  // namespace

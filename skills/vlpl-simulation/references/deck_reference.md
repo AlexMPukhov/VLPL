@@ -23,9 +23,9 @@ grid      { lambda0, nx ny nz, dx dy dz, boundary_x = periodic|open|absorbing, t
                                      # layers at both x ends, any angle (45 deg: 6e-4 in field);
                                      # lasers only through tfsf_x (docs/specs/x_absorber.md)
 numerics  { solver = rip_cc|yee|irip (yee: periodic boxes, cfl = 0.98; docs/specs/yee.md;
-            irip: implicit RIP, no Courant limit; ranks along x only so far;
+            irip: implicit RIP, no Courant limit; ranks along x, y, z (y, z only if grid.mpi_y, mpi_z are given);
             docs/specs/implicit_rip.md),
-            closure = box|o5 (irip: o5 corrects the oblique dispersion, e.g. 9-35 times less phase error for
+            closure = box|o5 (box; o5 by default in RZ with a block boost, except with media, metal or the implicit mover; irip: o5 corrects the oblique dispersion, e.g. 9-35 times less phase error for
             harmonics at 0.2-0.4 rad; not energy conserving, transient growth at the grid scale <= 2.15 for any
             dy / dx (the time-step term of the transverse factor is capped at k_perp c dt = 2); 2D, 3D
             (the transverse factor per mode in the y, z Fourier basis) and RZ (per radial eigenmode, also stretched
@@ -33,18 +33,19 @@ numerics  { solver = rip_cc|yee|irip (yee: periodic boxes, cfl = 0.98; docs/spec
             32; use about 32 cells), the TFSF plane (incident grid and tfsf_incident = modes) and the side tube (plane
             wave, flying focus, background plasma), all with leakage at round-off; RZ: with the TFSF plane (decision 78);
             decisions 72-77, docs/specs/overdense.md),
-            shape = 1|2|3 (3: Cart3D, no moving window; particles kept 2 cells below and 1 above an open edge),
+            shape = 2 (1|2|3; default 2 since decision 148, 1 before: shape 1 heats a dense plasma on the grid; 3: Cart3D,
+            no moving window; particles kept 2 cells below and 1 above an open edge),
             pusher = higuera_cary|boris, seed,
             beam_init = steady|gauss (self_field beams, RIP-CC: steady, the default, = the exact discrete steady state of the
             RIP-CC step, emittance kept; gauss = the Gauss-law field of decisions 24, 95; iRIP, Yee, RZ, CPML: gauss;
             decision 99),
-            filter_passes = 0 (passes of the Gauss-law-exact current filter: binomial of the charge; rip_cc, irip; with a
+            filter_passes = 0 (1 with a block boost; passes of the Gauss-law-exact current filter: binomial of the charge; rip_cc, irip; with a
             moving window at v = c (lab, decision 107) or in a boosted frame, where shape 2 with 1 - 2 passes is needed
             against the NCI of the streaming plasma, decision 104; docs/specs/solid_target.md),
             filter = binomial|projection|local (binomial, the default: every component of J smoothed as rho, so a
             drifting plasma keeps J = v rho and stays stable, any boundary and decomposition, decision 91;
             projection: only the longitudinal J, its change a gradient that radiates nothing (harmonics unfiltered),
-            y, z periodic, ranks along x only, elsewhere the local filter with a warning, decisions 69, 71; local:
+            y, z periodic, any rank grid, elsewhere the local filter with a warning, decisions 69, 71, 147; local:
             its change of J radiates at the grid scale. Projection and local make a relativistically drifting plasma
             unstable (W_field / K_e 0.1-1 in the streaming-plasma test, binomial 1e-10): not for beams or LWFA),
             filter_compensate = false (binomial: one compensating step along x (z in RZ) after the passes, response
@@ -58,7 +59,8 @@ numerics  { solver = rip_cc|yee|irip (yee: periodic boxes, cfl = 0.98; docs/spec
             auto: every step only if the deposit needs it),
             deposit = auto|global|tiled|box (auto: coloured tiles on the CPU, global on the GPU;
             box: one GPU block per tile with a fixed-point shared-memory box),
-            colliding beams (docs/specs/luminosity.md, decisions 126, 127):
+            colliding beams (docs/specs/luminosity.md, decisions 126, 127;
+            block luminosity also: cells_x = cells_y = cells_z = 1 (bin of a pair in cells), e0_gev = 0 (0: from the beams), bins = 210):
             slice_neutral = false (open x, periodic y, z: the y-z mean of J removed per x slice, no sheet field),
             reach_perp = 0 (> 0: guards for that many cells of transverse move per step, faster particles removed;
             the removal angle at the start, the removed macro-particles per species at the end, decision 128),
@@ -77,6 +79,27 @@ species <name> { charge, mass, density (n_c), ppc_x ppc_y ppc_z, ux uy uz, uth_x
                  self_field = false (steady fields of the beam moving with ux, docs/specs/beam_self_field.md),
                  t_start = 0 (load later, e.g. a witness beam in the window),
                  rigid_until = 0 (momenta frozen until then, current deposited; decision 98) }   # any number of blocks
+species <name> { species = muon- | muon+ | pion- | pion+ (short mu-, mu+, pi-, pi+) | electron | positron | proton |
+                 antiproton, lifetime (replaces the PDG value), decay = on, density, ... }
+                                     # a named particle (PDG charge, mass, proper lifetime; decision 135,
+                                     # docs/specs/species.md); general particles: particle.charge (one particle, e),
+                                     # particle.mass = 12 u (m_e, m_mu, m_pi, m_p, u, MeV/c^2, GeV/c^2, kg): the names of
+                                     # the VLPL family, preferred; the older charge, mass (m_e) stay valid; lifetime = 10 fs
+                                     # (proper, optional). decay (default on with a lifetime): a macro-particle is removed with
+                                     # probability 1 - exp(-dt / (gamma tau)) per step, random numbers from (seed, step,
+                                     # particle id): the same with any threads / ranks / GPUs; without products the
+                                     # charge stays in E; dir/decay.txt; all movers, Cart3D, 2D, RZ, MPI, GPU kernels;
+                                     # boosted frame: dt / gamma is invariant (no separate test)
+species <name> { species = pion+- | muon+-, decay_products = on | off | <species>, product_lifetime }   # decision 136: a decayed
+                                     # pion becomes one muon macro-particle (pi -> mu nu, p* = 29.792 MeV/c isotropic in
+                                     # the pion frame, boosted), a decayed muon one electron / positron (mu -> e nu nu,
+                                     # Michel spectrum), same weight and position: no new macro-particles, Gauss law kept;
+                                     # on (default for the VLPL family, accepted 2026-12-06): into <name>_mu (pions) /
+                                     # <name>_e (muons), created empty after the deck species if the deck has none
+                                     # (pi -> pi_mu -> pi_mu_e; product_lifetime: of the created muons); <species>: a deck
+                                     # species with the product's charge and mass; off: removal; with spin: muons of
+                                     # helicity -1 (mu+) / +1 (mu-), a_mu,
+                                     # and the Michel asymmetry +-P cos(theta) (2x - 1)
 species <name> { element = N, charge_state = 0, ionization = adk, ionization_electrons = <species>, max_charge_state,
                  ionization_current = true, ionization_bsi = none|tong_lin, ionization_tl_alpha = 6, ionization_m = 0,
                  ionization_potentials = 552.07, 667.05 eV, ionization_l = 0, 0, density (atoms, n_c) }
@@ -151,7 +174,10 @@ qed       { species = <leptons>, model = monte_carlo|deterministic|none, photons
                                      # pair spins; pair species mobile, charge -1 / +1, mass 1, density = 0; dir/qed.txt
                                      # adds N_pairs, E_pairs, <S+->, dir/qed_pairs.txt (dN/dx, dN/d eps);
                                      # examples/qed_cascade.deck (+ qed_cascade_estimate.py)
-laser     { a0, polarization = y|z, duration (intensity FWHM), delay (default 2 duration), waist,
+            + anomalous_moment = constant|field_dependent   # field_dependent: a = spin_anomaly a(chi_e)/(alpha/2pi) in T-BMT
+            + photon_polarization = true     # the photons carry Stokes vectors (needed by birefringence)
+            + birefringence = false          # vacuum birefringence phase of the photons, with or without pairs (decision 134)
+laser     { a0, polarization = z (y|z; no default in geometry = cartesian2d: give y (in the plane, p) or z (out of it, s)), duration (intensity FWHM), delay (default 2 duration), waist,
             waist_z (0: uniform in z; set = waist for a round 3D pulse), y_center, z_center,
             focus (x of the focus, default 0), mode_p, mode_l (Laguerre-Gauss), phase,   # boundary_x = open
             tfsf_x, angle }          # tfsf_x: TFSF plane inside the box instead of the left edge (also with CPML), the beam at `angle`
@@ -173,7 +199,7 @@ side      { faces = yz, margin = 2 (or y_lo, y_hi, z_lo, z_hi), a0, angle, eleva
             kinetic region or everywhere) }
                                      # a plane wave through the faces of a TFSF tube (y, z = const, inside the CPML),
                                      # any angle, exact discrete dispersion (docs/specs/side_injection.md)
-laser <name> { file = laser.h5, file_x, delay, t_center, y_center, z_center, a0 }   # from a LASY file
+laser <name> { file = laser.h5, file_mesh = laserEnvelope, file_iteration (default the last), file_x, delay, t_center, y_center, z_center, a0 }   # from a LASY file
                                                        # (any structure; propagated exactly from file_x,
                                                        # docs/specs/laser_file.md; also RZ (thetaMode kept as modes,
                                                        # exact Hankel propagation per mode), 2D (slab files) and the
@@ -231,6 +257,11 @@ medium [<name>] { model = drude|lorentz, density (wp^2 / omega0^2 = n / n_c), co
                                      # position; Cart3D, 2D, RZ (all modes), CPML (media one cell clear of the layers), MPI,
                                      # particles (also numerics.mover = implicit, Cart3D); not with o5, TFSF, side; moving window supported;
                                      # checkpoints with the media state; numerics.medium_tol = 1e-10, medium_maxit = 200, medium_restart = 30 (GMRES);
+                                     # numerics.medium_theta = 0.5 (Crank-Nicolson) .. 1 or auto (per cell 1/2 + 1/2 r / (1 + r),
+                                     # r = (omega_p dt / medium_theta_a0)^2, a0 = 10): theta on both sides of the medium coupling damps the
+                                     # unresolved plasma oscillation of a dense medium (|g| ~ 1 / (omega_p dt) at 1), the extra damping
+                                     # booked as dissipation and hybrid heat; not with bound, motional, filtered (decision 145,
+                                     # docs/specs/stiff_medium.md);
                                      # dir/medium.txt: K, W_dissipated, the balance, GMRES statistics (decision 84,
                                      # docs/specs/linear_medium.md, examples/plasma_mirror_2d.deck, rz_medium.deck)
 medium [<name>] { model = bound, atom = Rb | wavelength1, strength1[, wavelength2, strength2], density (atoms: n_a / n_c
@@ -244,22 +275,50 @@ medium [<name>] { model = bound, atom = Rb | wavelength1, strength1[, wavelength
                                      # medium_bound_maxit = 30; outer iterations in dir/medium.txt); Cart3D, 2D, MPI,
                                      # particles; relaxation, ADK ionization per level into electron-ion pairs at rest, RZ
                                      # (atoms on n_phi angles), checkpoints (decision 85, examples/rb_gas_2d.deck, rz_rb.deck)
-hybrid { density (n_e / n_c), profile, element | mass (m_e; proton), charge_state = 1, T_e = 0, T_i = 0 (eV),
-         collision_frequency = 0, gamma = 5/3, ppc_x = ppc_y = ppc_z = 2, every = 10, force = true, pressure = true,
-         collisions = true, coulomb_log = 0, profile_every = 0, plasma_state = <ion species>, switch_density,
-         return_density = switch_density }
+hybrid { density (n_e / n_c) | ion_density (n_i / n_c), profile, element | mass (m_e; one of the two is required), charge_state = 1,
+         T_e = 0, T_i = 0 (eV), collision_frequency = 0 (a warning if not given; spitzer with plasma_state), gamma = 5/3, ppc_x = ppc_y = ppc_z = 2, every = 10, force = true,
+         pressure = true, collisions = true, coulomb_log = 0, profile_every = 0, plasma_state = <ion species>,
+         switch_density, return_density = switch_density, return_density_from = all | markers, switch_atoms = 0,
+         return_atoms = switch_atoms, ionization = false, recombination = false, motional = true (off, with a
+         warning, with the filtered implicit mover or medium_theta),
+         motional_form = charge | dipole, motional_current = markers | grid, motional_sweeps = 10 }
+hybrid_ions <name> { element | mass, charge_state = 1, density | ion_density, profile, T_e, T_i }   # or { plasma_state, element }
+                                     # decision 140: one more ion species as its own kind of markers in the one fluid
+                                     # of block hybrid (same points, co-moving); hybrid.equilibrate = true: the kinds
+                                     # reach one mean T_e, T_i per cell; Spitzer with Z_eff; tests H10a-c, P10
+                                     # ionization = true (needs element; docs/specs/hybrid.md): impact ionization of the
+                                     # markers, thermal by their own electrons (RBEB <sigma v> over Maxwell-Juettner, the
+                                     # same cross-sections as the PIC impact ionization) and by the colliding PIC
+                                     # electrons (they pay); T_e pays C(Z') - C(Z), momentum kept;
+                                     # recombination = true (needs ionization): three-body by detailed balance (Saha), Z
+                                     # not below its value at load (H9a-c). Tests H8a-e (rates vs integral 4e-4 and Voronov, rate equation 6e-4,
+                                     # energy 1e-14). switch_atoms (plasma_state): markers also where n_i >= switch_atoms,
+                                     # neutral ones (Z = 0) included; with ion_density charge_state = 0 is allowed (P8)
+                                     # motional (decision 138, trial): the medium moves with the markers (E + V x B in
+                                     # the Drude response, the charge -div P carried with them), so the field pays the
+                                     # work of the medium force; the markers carry the Drude current J / wp^2
+                                     # (motional_current = markers: a moving mirror reflects with the Doppler factor);
+                                     # tests H7a-d (H7d: stable over 60000 steps); refused with filter_passes > 0
                                      # stage 1 (decision 132, docs/specs/hybrid.md): fluid markers carrying the Drude
                                      # medium (irip): they deposit wp^2 and nu, take the medium force rho_m E + u x B and
                                      # its Ohmic heat, move by that force and -grad p, T adiabatic; dir/hybrid.txt (energy,
-                                     # momentum, heat); Cartesian; no restart or window yet. Tests H1-H4 (test_hybrid):
+                                     # momentum, heat, force_work / pressure_work: energy the markers gained from the
+                                     # medium force / pressure, not taken from the field; test H5c; with filter_passes and the implicit mover the force uses
+                                     # T^t E, test H5d, and the medium current is filtered, T u, test M12); Cartesian; no restart or window yet. Tests H1-H4 (test_hybrid):
                                      # radiation pressure on flat and tilted (sawtooth) slabs, Ohmic heat; oblique
                                      # p-polarized light on sharp hybrid edges needs collision_frequency > 0
                                      # plasma_state + switch_density: markers from the hydro file above the switch, PIC
                                      # particles below (P6); collisions: PIC particles with the markers' ions and electrons,
                                      # momentum and heat into the markers (H5a: NRL slowing down, H5b: exact conservation)
                                      # collision_frequency = spitzer: nu per marker (Braginskii, NRL lnL, cap v_e / r_a; H6)
+                                     # collision_frequency = lee_more: the Lee-More conductivity (degeneracy, A^alpha, e-e collisions;
+                                     # Braginskii alpha_0 for T >> T_F, the Fermi-surface rate for T << T_F; FT4; decision 143); hybrid.txt: drift / Hall checks (FT5)
+                                     # fast-electron transport (test_fi_transport): Ohmic heat of the return current FT1, collisional
+                                     # slowing of a 2 MeV beam FT2, resistive B_z = eta t dj/dy FT3 (docs/specs/fi_transport.md)
                                      # return_density: markers below it become PIC electrons and ions (pairs v +- s n:
-                                     # charge, momentum, energy, T_e, T_i of the marker; P7); 0: never
+                                     # charge, momentum, energy, T_e, T_i of the marker; P7, P7c); 0: never
+                                     # return_density_from = all (default): threshold on the full n_e at the marker
+                                     # (markers + PIC electrons; no surface erosion, P7d); markers: markers alone
 diagnostic <name> { species, every (default output.every), gamma_min (default 1), bins (200),
             e_max_mev (1000), particles = false }   # beam_<name>.txt: Q, energy, spread, emittances,
                                      # sizes; spectrum_<name>.txt: dQ/dE; particles/ (docs/specs/beam_diagnostics.md)
@@ -274,7 +333,7 @@ thickness dz: a 2D run with the dz of a z-uniform Cart3D run equals one z column
 grid      { geometry = cartesian2d, lambda0, nx ny, dx dy, dz = 1 um (slab thickness of the totals), boundary_x,
             boundary_y = periodic|pml, mpi_x mpi_y, t_end }   # no nz, mpi_z, boundary_z
 ```
-rip_cc and irip (irip: ranks along x), shapes 1-3, current filter, open / absorbing x, CPML in y, lasers through the left
+rip_cc and irip (ranks along x and y; irip: along y only if grid.mpi_y is given), shapes 1-3, current filter, open / absorbing x, CPML in y, lasers through the left
 edge or a TFSF plane (incident grid or `tfsf_incident = modes`), moving window, species profiles, diagnostics, openPMD and
 checkpoints. Refused: yee, `side`, laser files other than slab files (LASY y of length 1), waist_z / mode_p / mode_l, self_field, ppc_z / zmin / zmax.
 The RIP-CC stability condition loses its z term: dx^2/dy^2 + dx^2 wp^2/4 < 1.
@@ -291,9 +350,9 @@ grid      { geometry = rz, modes = 2 (m = 0 .. modes - 1; or m_max = modes - 1),
             cell up to dr_max; keep k_perp dr <~ 1 where radiation must leave, stretch slowly; the openPMD
             records carry the node radii as rippic_r_nodes, the absorber is as thick as its outer cells) }
 numerics  { solver = rip_cc|irip (rip_cc: dz^2 (lambda_max + wp^2) / 4 < 1 is checked, lambda_max of the
-            radial operators grows with the modes near the axis; irip: no limit), shape = 1|2 (2 is
-            folded across the axis, less noise there; recommended), pusher, seed,
-            filter_passes = 0 (RZ: passes of the charge-conserving current filter, smoothing the charge in z and
+            radial operators grows with the modes near the axis; irip: no limit), shape = 2 (1|2; 2, the default, is
+            folded across the axis, less noise there), pusher, seed,
+            filter_passes = 0 (1 with a block boost; RZ: passes of the charge-conserving current filter, smoothing the charge in z and
             per mode in r; 1-2 bring the axis noise to FBPIC's, the Gauss law stays exact also at open edges,
             decision 54), filter = binomial|projection|local (binomial, the default: every component smoothed in z,
             J_z in r as rho, stable for drifting plasma, decision 91; projection: the change of J is the gradient of
@@ -328,10 +387,12 @@ numerics  { solver = rip_cc|irip (rip_cc: dz^2 (lambda_max + wp^2) / 4 < 1 is ch
             energy conserved to mover_tol, Gauss law exact (charge states per particle included), no omega_p dt limit, no grid heating; irip with closure = box,
             shape 2 or 3, Cart3D and cartesian2d, periodic or open x; RZ with modes = 1 or 2 (m = 0, 1), shape 2: the deposit then
             uses a C1 density-conserving radial map (decision 82; load with ppc_r >= 8: the axis node gets 1e-3 of the
-            density wrong with 8, 9e-2 with 2); no pml, TFSF, side tube, window or filter yet; momenta at integer times; cost
+            density wrong with 8, 9e-2 with 2); filter_passes with filter = binomial in Cart3D and 2D (decision 137: the filtered
+            current in the field step, its transpose on the work field, so W + K stays conserved; hybrid markers feel T^t E and deposit T u, tests H5d, M12); no pml, TFSF, side tube,
+            window, local or projection filter, no filter in RZ yet; momenta at integer times; cost
             4-8 particle passes per step at omega_p dt < 1, ~10-30 at 2-10; decisions 81, 82, docs/specs/implicit_mover.md),
             mover_tol = 1e-6, mover_maxit = 100, mover_anderson = 5 }
-species <name> { charge, mass, density, ppc_z ppc_r ppc_theta (default 1 1 4), uz ux uy, uth_z uth_x uth_y,
+species <name> { charge, mass, density, ppc_z ppc_r ppc_theta (default 1, 1, 2 (2 modes - 1), at least 4), uz ux uy, uth_z uth_x uth_y,
                  zmin zmax rmin rmax, density_function = f(z, r, x, y, phi), t_start, mobile = true (false: a fixed
                  background, e.g. ions), self_field = false (true: the steady field of a beam along z, open z, at the
                  start; Gauss law at round-off; decision 83) }   # deposition with density-conserving shapes (decision 53)
@@ -374,7 +435,7 @@ species <name> { file = beam.h5, z_center, x_offset, y_offset, self_field, rigid
 wake <name> { x, y, every }          # RZ probe off the axis (all modes): E_z, E_x - c B_y, E_y + c B_x and their integral at
                                      # fixed xi = z - c t; beam_slices as Cart3D (docs/specs/structure3d.md section 5,
                                      # decision 105; example examples/rz_corrugated_pipe.deck)
-laser     { a0, polarization = x|y, duration, delay, waist, focus, mode_p, mode_l, phase, y_center, z_center, tfsf_x }
+laser     { a0, polarization = x (x|y), duration, delay, waist, focus, mode_p, mode_l, phase, y_center, z_center, tfsf_x }
                                      # round, centred on the axis (default) or off it in the transverse plane, projected on the modes
                                      # (LG_p^l: modes >= |l| + 2; off the axis: enough modes for its azimuthal content); boundary_z = open
                                      # tfsf_x: a TFSF plane at z = tfsf_x (normal incidence; the incident field from a vacuum RZ grid
@@ -413,9 +474,10 @@ quadrupole <name> { x_start, length, gradient [T/m], y_center, z_center }   # ha
 quadrupole_lattice { file, x_offset, y_center, z_center }   # lines: x_start [m] length [m] gradient [T/m]
 species <name> { file = beam.h5, file_species, file_iteration, x_center, y_center, z_center, y_offset, z_offset,
                  total_charge, macroparticles, resample_smoothing, self_field, rigid_until }
-                                     # a beam from an openPMD particle file (electrons / positrons; the charge centroid at
+                                     # a beam from an openPMD particle file (any particle: charge and mass of the file, species = <name> checks
+                                     # it and gives its lifetime, decision 135; the charge centroid at
                                      # x_center; resampling as GEM-PIC-RZ); the summary prints its moments
-bunch <name> { species = electron|positron, charge (total, e.g. 10 pC), energy (kinetic) | gamma, energy_spread (relative rms),
+bunch <name> { species = electron|positron|proton|muon-|muon+|pion-|pion+|... or particle.mass + particle.charge (any particle), decay, charge (total, e.g. 10 pC), energy (kinetic) | gamma, energy_spread (relative rms),
                sigma_x, sigma_y (default sigma_x), sigma_z, emittance_x, emittance_y (normalized rms; default emittance_x),
                z_center, x_offset, y_offset, macroparticles = 100000, self_field, t_start, rigid_until }
                                      # a Gaussian bunch without a file, in the coordinates of the beam in every geometry:

@@ -31,17 +31,17 @@ std::string summary_of(const std::string& path, bool names) {
 }
 
 bool rejected(const std::string& text, const std::string& expect, std::string& msg) {
-    write("deck_tmp_bad.deck", text);
+    write(tmp_deck("deck_tmp_bad.deck"), text);
     try {
-        Deck d = Deck::read("deck_tmp_bad.deck");
+        Deck d = Deck::read(tmp_deck("deck_tmp_bad.deck"));
         d.apply_standard_names();
         Config::from_deck(d);
     } catch (const std::exception& e) {
         msg = e.what();
-        std::remove("deck_tmp_bad.deck");
+        std::remove(tmp_deck("deck_tmp_bad.deck").c_str());
         return msg.find(expect) != std::string::npos;
     }
-    std::remove("deck_tmp_bad.deck");
+    std::remove(tmp_deck("deck_tmp_bad.deck").c_str());
     msg = "accepted";
     return false;
 }
@@ -90,11 +90,11 @@ const char* old_deck =
 
 void test_deck(Comm& comm) {
     if (comm.rank != 0) return;
-    write("deck_tmp_old.deck", old_deck);
-    const std::string ref = summary_of("deck_tmp_old.deck", false);
+    write(tmp_deck("deck_tmp_old.deck"), old_deck);
+    const std::string ref = summary_of(tmp_deck("deck_tmp_old.deck"), false);
 
     // 1. the same deck with ';', blocks on one line and a comment after a statement
-    write("deck_tmp_semi.deck",
+    write(tmp_deck("deck_tmp_semi.deck"),
           "grid { geometry = rz; modes = 2; lambda0 = 0.8 um   # reference wavelength\n"
           "  nz = 256; nr = 32\n"
           "  dz = 0.05 um; dr = 0.2 um; boundary_z = open; t_end = 200 fs }\n"
@@ -104,7 +104,7 @@ void test_deck(Comm& comm) {
           "window { start = 40 fs; velocity = 1 }\n"
           "species electrons { charge = -1; mass = 1; density = 0.01; zmin = 13 um; ppc_r = 2; ppc_theta = 8 }\n"
           "output {\n  dir = out_deck_test; every = 50\n}\n");
-    const std::string semi = summary_of("deck_tmp_semi.deck", true);
+    const std::string semi = summary_of(tmp_deck("deck_tmp_semi.deck"), true);
     check("deck: statements with ';' and blocks on one line = one key per line (start-up summary)", semi == ref && !ref.empty(),
           fmt("%.0f characters", double(ref.size())));
 
@@ -112,7 +112,7 @@ void test_deck(Comm& comm) {
     const double nc_cm3 = 1.11485422e21 / (0.8 * 0.8);               // critical density at 0.8 um
     char dens[64];
     std::snprintf(dens, sizeof dens, "%.10e cm^-3", 0.01 * nc_cm3);
-    write("deck_tmp_names.deck",
+    write(tmp_deck("deck_tmp_names.deck"),
           std::string("grid { geometry = rz; m_max = 1; nz = 256; nr = 32; dz = 0.05 um; dr = 0.2 um; boundary_z = open; t_end = 200 fs }\n"
                       "numerics { solver = rip_cc; pusher = higuera_cary }\n"
                       "laser { a0 = 2.5; polarization = y; wavelength = 0.8 um; tau_fwhm = 10 fs; waist = 4 um; z_focus = 20 um }\n"
@@ -120,16 +120,16 @@ void test_deck(Comm& comm) {
                       "species electrons { charge = -1; mass = 1; density = ") + dens +
               "; zmin = 13 um; ppc_r = 2; ppc_theta = 8 }\n"
               "output { dir = out_deck_test; every = 50 }\n");
-    const std::string names = summary_of("deck_tmp_names.deck", true);
-    Deck dn = Deck::read("deck_tmp_names.deck");
+    const std::string names = summary_of(tmp_deck("deck_tmp_names.deck"), true);
+    Deck dn = Deck::read(tmp_deck("deck_tmp_names.deck"));
     dn.apply_standard_names();
     Config cn = Config::from_deck(dn);
     const double dd = std::abs(cn.species[0].density / 0.01 - 1);
     check("deck: common names (m_max, wavelength, tau_fwhm, z_focus) and a density in cm^-3 = the old keys",
           names == ref && cn.modes == 2 && dd < 1e-7,
           fmt("density %.3e cm^-3 -> n / n_c off by %.1e", 0.01 * nc_cm3, dd));
-    write("deck_tmp_nc.deck", std::string(old_deck));
-    Deck dc = Deck::read("deck_tmp_nc.deck");
+    write(tmp_deck("deck_tmp_nc.deck"), std::string(old_deck));
+    Deck dc = Deck::read(tmp_deck("deck_tmp_nc.deck"));
     dc.override_from("species electrons.density=0.01 n_c");
     check("deck: a density with the unit n_c", Config::from_deck(dc).species[0].density == 0.01, "");
 
@@ -162,9 +162,9 @@ void test_deck(Comm& comm) {
         const char* swap[][2] = {{"grid {", "Grid {"}, {"geometry   =", "Geometry ="}, {"lambda0    =", "LAMBDA0 ="}, {"laser {", "LASER {"},
                                  {"duration     =", "Duration ="}, {"species electrons {", "Species electrons {"}, {"ppc_theta =", "PPC_Theta ="}};
         for (auto& s : swap) u.replace(u.find(s[0]), std::string(s[0]).size(), s[1]);
-        write("deck_tmp_case.deck", u);
-        const std::string cs = summary_of("deck_tmp_case.deck", true);
-        Deck dk = Deck::read("deck_tmp_case.deck");
+        write(tmp_deck("deck_tmp_case.deck"), u);
+        const std::string cs = summary_of(tmp_deck("deck_tmp_case.deck"), true);
+        Deck dk = Deck::read(tmp_deck("deck_tmp_case.deck"));
         check("deck: keys and block kinds in any case = lower case; the name of a species keeps its case",
               cs == ref && Config::from_deck(dk).species[0].name == "electrons", "");
     }
@@ -176,8 +176,8 @@ void test_deck(Comm& comm) {
         u += "bunch Witness { species = electron; charge = 10 pC; energy = 203.8887 MeV; energy_spread = 1e-4\n"
              "  sigma_x = 3 um; sigma_y = 2 um; sigma_z = 4 um; emittance_x = 1 mm*mrad; emittance_y = 0.5 um\n"
              "  z_center = 6 um; x_offset = 0.5 um; macroparticles = 200000 }\n";
-        write("deck_tmp_bunch.deck", u);
-        Deck db = Deck::read("deck_tmp_bunch.deck");
+        write(tmp_deck("deck_tmp_bunch.deck"), u);
+        Deck db = Deck::read(tmp_deck("deck_tmp_bunch.deck"));
         db.apply_standard_names();
         Config cb = Config::from_deck(db);
         const SpeciesConfig* sb = nullptr;
@@ -225,13 +225,13 @@ void test_deck(Comm& comm) {
         std::string v = u;
         v.replace(v.find("energy = 203.8887 MeV"), 21, "energy = 203.8887 MeV; gamma = 400");
         okb += rejected(v, "one of them", m2);
-        v = u; v.replace(v.find("species = electron"), 18, "species = proton");
-        okb += rejected(v, "electron or positron", m2);
+        v = u; v.replace(v.find("species = electron"), 18, "species = kaon+");
+        okb += rejected(v, "other particles: particle.mass", m2);
         v = u; v.replace(v.find("charge = 10 pC"), 14, "charge = 10");
         okb += rejected(v, "a unit is required", m2);
-        check("deck: bunch block: energy with gamma, a proton, a charge without a unit rejected", okb == 3, fmt("%.0f of 3", okb));
+        check("deck: bunch block: energy with gamma, an unknown particle, a charge without a unit rejected", okb == 3, fmt("%.0f of 3", okb));
     }
-    for (const char* f : {"deck_tmp_old.deck", "deck_tmp_semi.deck", "deck_tmp_names.deck", "deck_tmp_nc.deck", "deck_tmp_case.deck",
-                          "deck_tmp_bunch.deck"})
-        std::remove(f);
+    for (const std::string& f : {tmp_deck("deck_tmp_old.deck"), tmp_deck("deck_tmp_semi.deck"), tmp_deck("deck_tmp_names.deck"), tmp_deck("deck_tmp_nc.deck"), tmp_deck("deck_tmp_case.deck"),
+                          tmp_deck("deck_tmp_bunch.deck")})
+        std::remove(f.c_str());
 }

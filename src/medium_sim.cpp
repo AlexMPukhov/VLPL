@@ -20,6 +20,7 @@ void Config::check_media() const {
     int nb = 0;
     for (const MediumConfig& m : media) nb += m.bound ? 1 : 0;
     if (nb > 1) bad("one block with model = bound (yet)");
+    if (nb > 0 && hybrid.on && filter_passes > 0) bad("model = bound: not with hybrid markers and filter_passes > 0 (the filtered medium, decision 137)");
 }
 
 // RZ: the volumes of the current positions per component (Jz, Jphi at the nodes: 2 pi A_j dz; Jr at the half nodes: 2 pi B_j dz)
@@ -39,6 +40,7 @@ void Simulation::setup_medium() {
     medium = std::make_unique<Medium>();
     Medium& M = *medium;
     M.tol = cfg.medium_tol; M.maxit = cfg.medium_maxit; M.restart = cfg.medium_restart;
+    M.theta = cfg.medium_theta; M.theta_a0 = cfg.medium_theta_a0;
     M.btol = cfg.medium_bound_tol; M.bmaxit = cfg.medium_bound_maxit;
     double mx;
     if (cfg.rz) {
@@ -121,6 +123,7 @@ void medium_diagnostics(Simulation& s, bool root, double wtot) {
                          M.bound ? (M.bc.ion ? "  newton_total  newton_max  newton_unconverged (model = bound: outer iterations)  ionized  emitted"
                                              : "  newton_total  newton_max  newton_unconverged (model = bound: outer iterations)") : "");
     }
+    s.energy_all = wtot + K + M.dissipated;
     const MediumStats& st = M.stats;
     std::fprintf(s.medium_f, "%ld %.6e %.12e %.12e %.12e %ld %ld %ld %ld %.3e", s.istep, s.t, K, M.dissipated, wtot + K + M.dissipated,
                  st.solves, st.iterations, st.max_iterations, st.unconverged, st.last_residual);
@@ -153,6 +156,11 @@ void medium_summary(FILE* f, const Config& c) {
     if (!c.media.empty())
         std::fprintf(f, "  medium solve: GMRES(%d), tol %g, at most %d iterations per step (decision 84)\n", c.medium_restart, c.medium_tol,
                      c.medium_maxit);
+    if (c.medium_theta < 0)
+        std::fprintf(f, "  medium step: theta = auto, 1/2 + 1/2 r / (1 + r), r = (omega_p dt / %g)^2 per cell (decision 145)\n", c.medium_theta_a0);
+    else if (c.medium_theta != 0.5)
+        std::fprintf(f, "  medium step: theta = %g (Crank-Nicolson 0.5; the unresolved plasma oscillation decays by ~%.2g per step for "
+                        "omega_p dt >> 1, decision 145)\n", c.medium_theta, (1 - c.medium_theta) / c.medium_theta);
 }
 
 // model = bound with ionization = adk and the species electrons, ions: the ionized density accumulated per atom position becomes an

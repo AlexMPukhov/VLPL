@@ -12,13 +12,15 @@
 #pragma once
 #include <vector>
 #include "grid.hpp"
+#include "ysplit.hpp"
 
 class Comm;
 class Fields;
 
 class FreeSpace {
 public:
-    explicit FreeSpace(const Domain& d);
+    // comm: needed with ranks along y or z (collective): the planes of a slab are shared out whole among its ranks (src/ysplit.hpp)
+    explicit FreeSpace(const Domain& d, Comm* comm = nullptr);
     // the charge of set s (0: beta = +1, 1: beta = -1) for the next gather from its current jx^{n+1/2} (guards summed)
     void from_current(int s, const Field& jx, const Domain& d, Comm& comm);
     // add the deposited charge rho (at x half nodes, guards summed) of a species of set s (the start)
@@ -34,7 +36,10 @@ public:
     static std::vector<double> green_free(int ny, int nz, double hy, double hz);   // the same layout, G_free alone
     static std::vector<double> green_periodic(int ny, int nz, double hy, double hz);   // the same layout, G_per alone
 private:
-    int nx_, ny_, nz_, my_, mz_;
+    int nx_, ny_, nz_, my_, mz_;             // nx_: the x planes this rank solves; ny_, nz_: of the whole box
+    xlines::YSplit ys_;
+    std::vector<xlines::Box> pl_;            // whole planes per rank (ranks along y or z)
+    Buf<double> own_, pln_;                  // the rank's cells, its planes (complex)
     Buf<double> kern_, w_, t_, twy_, twz_;
     Field rho_[2], ec_[2][2], tmp_;
 };

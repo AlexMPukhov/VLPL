@@ -205,9 +205,8 @@ static void lumi_wrap(Comm& comm) {
                        " boundary_x = open\n t_end = 1 fs\n}\nnumerics {\n solver = irip\n reach_perp = 2\n}\n"
                        "species e {\n charge = -1\n mass = 1\n density = 0\n}\nspecies ph {\n kind = photon\n}\n"
                        "qed {\n species = e\n photons = ph\n}\n";
-    const char* path = "lumi_wrap_tmp.deck";
-    if (comm.rank == 0)
-        if (FILE* f = std::fopen(path, "w")) { std::fputs(text, f); std::fclose(f); }
+    const std::string path = tmp_deck("lumi_wrap_tmp.deck");
+        if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text, f); std::fclose(f); }
     comm.barrier();
     Config c = Config::from_deck(Deck::read(path));
     Simulation sim(c, comm);
@@ -230,7 +229,7 @@ static void lumi_wrap(Comm& comm) {
     for (double v : z) if (!(v >= 0 && v < Lz)) out += 1;
     comm.allreduce_sum(&out, 1);
     comm.allreduce_sum(&cnt, 1);
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
     check("periodic wrap L5: photons crossing the z box 1.6 times per step stay inside it", out == 0 && cnt == n,
           fmt("%.0f photons, %.0f outside [0, L_z)", cnt, out));
 }

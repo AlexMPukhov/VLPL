@@ -45,3 +45,7 @@ output {
   slice_z      = 16.0 um
   slice_fields = Ey
 }
+
+numerics {
+  shape = 1                    # the default when this benchmark was run (2 since decision 148)
+}

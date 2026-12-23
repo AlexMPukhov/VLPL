@@ -167,7 +167,8 @@ void Writer::open(const std::string& path) {
     if (s_.dom.solver == Solver::Yee) h5::attr(meshes_, "fieldSolver", "Yee");
     else if (s_.dom.solver == Solver::IRip) {
         h5::attr(meshes_, "fieldSolver", "other");
-        h5::attr(meshes_, "fieldSolverParameters", "iRIP, box closure (implicit RIP-CC with time-averaged Ex, Bx; c dt = dx)");
+        h5::attr(meshes_, "fieldSolverParameters", s_.cfg.o5 ? "iRIP, o5 closure (implicit RIP-CC with time-averaged Ex, Bx, oblique dispersion corrected; c dt = dx)"
+                                                               : "iRIP, box closure (implicit RIP-CC with time-averaged Ex, Bx; c dt = dx)");
     } else {
         h5::attr(meshes_, "fieldSolver", "other");
         h5::attr(meshes_, "fieldSolverParameters", "RIP-CC (X-dispersionless, c dt = dx; Pukhov, JCP 418, 109622 (2020))");
@@ -892,6 +893,13 @@ void read_checkpoint(Simulation& s, const std::string& path) {
     for (Species& sp : s.species) {
         if (!h5::exists(pa, sp.name)) continue;                         // not loaded yet (t_start)
         h5::Id g = h5::open_group(pa, sp.name);
+        {   // a beam from a file: charge and mass were taken from the file at the load (decision 135), so from the checkpoint now
+            SpeciesConfig& sc = s.cfg.species[size_t(&sp - s.species.data())];
+            if (!sc.file.path.empty() && !sc.file.gen.on && h5::exists(g, "charge") && h5::exists(g, "mass")) {
+                sc.q = sp.q = h5::attr_num<double>(h5::open_group(g, "charge"), "value");
+                sc.m = sp.m = h5::attr_num<double>(h5::open_group(g, "mass"), "value");
+            }
+        }
         const auto recs = species_records(g, sp, s.cfg.rz);
         h5::Id pp = h5::open_group(g, "particlePatches");
         if (same) {

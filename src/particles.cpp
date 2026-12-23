@@ -4,6 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
+#include "fixed_sum.hpp"
 #include "geometry.hpp"
 #include "pushers.hpp"
 #include "external.hpp"
@@ -439,17 +440,28 @@ void push_store_split(Species& s, Fields& fp, Fields& fm, const Domain& d, Pushe
     });
 }
 
+// The charge density through the fixed-point adder (decision 133): the same rho with any number of threads; added to rho.
+static FixedDeposit& rho_acc() {
+    static FixedDeposit* a = new FixedDeposit;
+    return *a;
+}
 template <class G, class St, int O> void rho_impl(const Species& sp, Field& rho, const Domain& d, double x0, double x1, bool range) {
+    const long n = long(sp.size());
+    if (n == 0) return;
     const double ih0 = 1.0 / d.h[0], ih1 = 1.0 / d.h[1], ih2 = 1.0 / d.h[2], iv = 1.0 / d.cell_volume();
     const double lo0 = d.lo(0), lo1 = d.lo(1), lo2 = d.lo(2), q = sp.q;
     const PartViews P = views(const_cast<Species&>(sp));
     const FV R = rho.view();
-    par_for(long(sp.size()), [=] HD(long p) {
+    const double mw = par_max_abs(n, [=] HD(long p) { return P.w[p] * (P.zs ? double(P.zs[p]) : 1.0); });
+    Field* const Rf[1] = {&rho};
+    const Fx128Add add = rho_acc().begin(Rf, 1, 2.0 * double(n) * std::fabs(q) * mw * iv);
+    par_for(n, [=] HD(long p) {
         if (range && (P.x[p] < x0 || P.x[p] >= x1)) return;
         const double ih[3] = {ih0, ih1, ih2};
         const double r[3] = {P.x[p] - lo0, P.y[p] - lo1, P.z[p] - lo2};
-        G::template deposit_rho<St, O>(R, r, ih, (P.zs ? q * P.zs[p] : q) * P.w[p] * iv);
+        G::template deposit_rho<St, O>(R, r, ih, (P.zs ? q * P.zs[p] : q) * P.w[p] * iv, add);
     });
+    rho_acc().end(Rf, 1, true);
 }
 
 void deposit_rho(const Species& s, Field& rho, const Domain& d, int order) {

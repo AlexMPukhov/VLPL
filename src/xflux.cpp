@@ -217,6 +217,11 @@ public:
             s.comm.allreduce_sum(v2, 4);
         }
         const double absorbed = v2[0], win = v2[1], lost = v2[2], inj = v2[3];
+        if (step % s.cfg.every == 0) {                 // for the energy check at the end of the run (safety.cpp)
+            s.flux_net = inj - sum_[0] - sum_[1] - lost;
+            s.flux_in = inj;
+            s.flux_step = step;
+        }
         if (log_ && step % s.cfg.every == 0) {
             const double dt = s.dom.dt();
             std::fprintf(log_, "%ld %.6e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e\n", step, step * dt,

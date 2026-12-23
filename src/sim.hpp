@@ -63,6 +63,18 @@ struct SpeciesConfig {
     IonizationConfig ion;
     SpinConfig spin;                             // spin = sx sy sz: attributes s0 s1 s2, T-BMT (qed.hpp, decision 93)
     bool photon = false;                         // kind = photon: q = 0, empty at the start, filled by qed.photons
+    // decision 135 (particle_data.hpp, decay.hpp): `species = muon-` names the particle (charge, mass, lifetime); lifetime =
+    // the proper mean lifetime (code units, 0: stable); decay: macro-particles removed with probability 1 - exp(-dt / (gamma tau))
+    std::string particle;
+    double lifetime = 0;
+    bool decay = false;
+    // decay_products (decay.hpp, decision 136): a decaying pion (muon) becomes a muon (electron / positron) macro-particle of the
+    // same weight in this species (index into Config::species; -1: removed). decay_products_key: on, off or a species name
+    std::string decay_products_key = "on";
+    bool decay_products_set = false;             // decay_products given in the deck
+    double product_lifetime = 0;                 // pions: proper lifetime of the created <name>_mu (code units; 0: PDG muon), family key
+    int decay_products = -1;
+    std::string created_by;                      // a product species made by decay_products = on: the name of its parent
     double q2() const { return ion.on || ion.states ? double(ion.zmax) * ion.zmax : q * q; }   // q^2 for the omega_p checks (the highest state)
     // the electrons it can free (n_c); a plasma-state species: none (its electrons are loaded and counted in their species)
     double wp2_electrons() const { return (ion.on || ion.states) && pstate.empty() ? density * (ion.zmax - ion.z0) : 0.0; }
@@ -151,6 +163,8 @@ struct Config {
     double medium_bound_tol = 1e-8;              // numerics.medium_bound_tol: model = bound, the outer iteration (max |dEt| / max |Et|)
     int medium_bound_maxit = 30;                 // numerics.medium_bound_maxit
     int medium_restart = 30;                     // numerics.medium_restart: Krylov vectors (memory: restart + 2 vectors of 2 N)
+    double medium_theta = 0.5;                   // numerics.medium_theta: 1/2 Crank-Nicolson, up to 1 damps the stiff plasma mode, -1 auto (decision 145)
+    double medium_theta_a0 = 10;                 // numerics.medium_theta_a0: auto, theta = 1/2 + 1/2 r / (1 + r), r = (omega_p dt / a0)^2
     void check_media() const;
     LaserConfig laser;                           // block `laser`
     std::vector<LaserConfig> extra_lasers;       // blocks `laser <name>`, summed with `laser`
@@ -295,8 +309,13 @@ public:
     std::shared_ptr<struct ImplicitMover> mover; // numerics.mover = implicit: its work arrays (implicit_mover.cpp)
     std::unique_ptr<Medium> medium;              // O7: blocks `medium` (medium.hpp); null: none
     std::unique_ptr<Hybrid> hybrid;              // block hybrid (hybrid.hpp, decision 132); null: none
+    double energy_all = 0;                       // the last total energy of diag.txt with media and markers (rank 0)
+    double flux_net = 0, flux_in = 0;            // output.xflux: laser energy in - field and particle energy out, the laser energy in (all ranks) ...
+    long flux_step = -1;                         // ... at this step (-1: not measured)
+    std::shared_ptr<struct EnergyCheck> energy_check;   // the energy balance over the run (safety.cpp, decision 148)
     FILE* hybrid_f = nullptr;                    // dir/hybrid.txt (rank 0)
     std::shared_ptr<struct Ionization> ionization;   // field ionization (ionization.cpp); null: none
+    std::shared_ptr<struct Decay> decay;             // decay of unstable particles (decay.cpp, decision 135); null: none
     std::shared_ptr<struct Qed> qed;             // spin and QED (qed.cpp); null: none
     std::shared_ptr<struct Collisions> collisions;   // binary collisions (collisions.cpp); null: none
     std::vector<char> split;                     // per species: pushed by qed_push in stage Push, moved in stage MoveDeposit (decision 15)

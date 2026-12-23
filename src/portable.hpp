@@ -165,6 +165,17 @@ HD inline void block_add(long long* p, long long v) {
     std::memcpy(p, &s, sizeof s);
 #endif
 }
+// Bit copy of one word W (unsigned or unsigned long long) between raw attribute bytes that hold doubles, floats or
+// ints: through memcpy on the host, so the copy does not read a double through an integer pointer (strict aliasing,
+// as in block_add above; external audit F-02, 2026-12-19); g++ makes it one load and one store. On the device a plain
+// word copy (nvcc does not reorder by type, and a byte-wise memcpy of unknown alignment would be slower).
+template <class W> HD inline void copy_word(unsigned char* d, const unsigned char* s) {
+#if defined(__CUDA_ARCH__)
+    *reinterpret_cast<W*>(d) = *reinterpret_cast<const W*>(s);
+#else
+    std::memcpy(d, s, sizeof(W));
+#endif
+}
 #if RIP_GPU
 // MinB: blocks of 256 threads per SM the register allocation must allow (__launch_bounds__), e.g. 3
 // for <= 85 registers; 1 leaves the compiler free.
@@ -369,9 +380,27 @@ template <class F> inline double par_sum(long n, F f) {
 #if RIP_GPU
     return rip_reduce(n, f, RipSum{});
 #else
+    // fixed blocks of 2048 terms, summed in block order (decision 133): the same result with any number of threads
+    // (an OpenMP reduction combines the per-thread sums in the order the threads finish)
+    constexpr long B = 2048;
+    const long nb = (n + B - 1) / B;
+    if (nb <= 1) {
+        double s = 0;
+        for (long i = 0; i < n; ++i) s += f(i);
+        return s;
+    }
+    thread_local std::vector<double> part;
+    if (long(part.size()) < nb) part.resize(size_t(nb));
+    double* pp = part.data();
+#pragma omp parallel for schedule(static)
+    for (long b = 0; b < nb; ++b) {
+        const long e = std::min(n, (b + 1) * B);
+        double s = 0;
+        for (long i = b * B; i < e; ++i) s += f(i);
+        pp[b] = s;
+    }
     double s = 0;
-#pragma omp parallel for reduction(+ : s) schedule(static)
-    for (long i = 0; i < n; ++i) s += f(i);
+    for (long b = 0; b < nb; ++b) s += pp[b];
     return s;
 #endif
 }

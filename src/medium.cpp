@@ -2,6 +2,7 @@
 #include "env.hpp"
 #include "medium.hpp"
 #include "deck.hpp"
+#include "filter.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -233,10 +234,178 @@ double medium_build(Medium& M, const Domain& d, const std::vector<MediumConfig>&
     return mx;
 }
 
+
+void Medium::set_filter(const Domain& d, int passes) {
+    filt = passes;
+    if (passes <= 0) return;
+    for (int a = 0; a < 2; ++a) { su[a].resize(d); gu[a].resize(d); su[a].fill(0); gu[a].fill(0); }
+    for (int a = 0; a < 3; ++a) { et[a].resize(d); uf[a].resize(d); }
+    fw.resize(d); rf.resize(d);
+    have_last = false;
+}
+void Medium::set_motional(const Domain& d) {
+    mot = true;
+    for (Field& f : mv) { f.resize(d); f.fill(0); }
+    for (Field& m : mm) { m.resize(d); m.fill(0); }
+    for (int a = 0; a < 3; ++a) { me[a].resize(d); mj[a].resize(d); mg[a].resize(d); me[a].fill(0); mj[a].fill(0); }
+}
+
+// decision 138: the motional terms of the step (Cart3D, cartesian2d), from B^n and P^n. The markers' work is
+// sum_b sum_a V_a(b) f[3 b + a] (Hybrid::advance shares f by mass with the weights V is deposited with), f the force of
+// Hybrid::accumulate. Its u x B part, -u_b (V x B)_b, is paid by the medium when its electrons feel E + V x B (me, the same
+// B interpolation as the force); its (P . grad) E part, V_a(b) P_b d_b E_a, by the field through the current mj, the adjoint of
+// that stencil: R_a = -sum_b D_b (V_a(b) P_b / h_b) at the charge positions, then mj at the current positions (the transpose of
+// the interpolation of E to the charge positions). mj also moves P, so -div P (the medium charge) travels with the fluid and
+// the Gauss law stays exact. Exact up to the time levels (B^n, P^n here; (F^n + F^{n+1}) / 2 and P^{n+1} in the force).
+void medium_motional(Medium& M, const Domain& d, Comm& comm, const FV Bx, const FV By, const FV Bz) {
+    comm.exchange(d, {&M.P[0], &M.P[1], &M.P[2], &M.mv[0], &M.mv[1], &M.mv[2], &M.mv[3], &M.mv[4], &M.mv[5], &M.mv[6], &M.mv[7], &M.mv[8], &M.mm[0], &M.mm[1], &M.mm[2]});
+    const FV M0 = M.mm[0].view(), M1 = M.mm[1].view(), M2 = M.mm[2].view();
+    const int form = M.mform;
+    const FV V00 = M.mv[0].view(), V01 = M.mv[1].view(), V02 = M.mv[2].view();   // at Jx
+    const FV V10 = M.mv[3].view(), V11 = M.mv[4].view(), V12 = M.mv[5].view();   // at Jy
+    const FV V20 = M.mv[6].view(), V21 = M.mv[7].view(), V22 = M.mv[8].view();   // at Jz
+    const FV P0 = M.P[0].view(), P1 = M.P[1].view(), P2 = M.P[2].view();
+    const FV E0 = M.me[0].view(), E1 = M.me[1].view(), E2 = M.me[2].view();
+    const FV R0 = M.mg[0].view(), R1 = M.mg[1].view(), R2 = M.mg[2].view();
+    const double ix = 1.0 / d.h[0], iy = 1.0 / d.h[1], iz = 1.0 / d.h[2];
+    const bool flat = d.flat;
+    for_owned(d, [=] HD(int i, int j, int k) {
+        {   // Jx: (V x B)_x = Vy Bz - Vz By
+            const double bz = 0.5 * (Bz(i, j - 1, k) + Bz(i, j, k)), by = 0.5 * (By(i, j, k - 1) + By(i, j, k));
+            E0(i, j, k) = V01(i, j, k) * bz - V02(i, j, k) * by;
+        }
+        {   // Jy: (V x B)_y = Vz Bx - Vx Bz
+            const double bz = 0.5 * (Bz(i, j, k) + Bz(i + 1, j, k));
+            const double bx = 0.25 * (Bx(i, j, k - 1) + Bx(i + 1, j, k - 1) + Bx(i, j, k) + Bx(i + 1, j, k));
+            E1(i, j, k) = V12(i, j, k) * bx - V10(i, j, k) * bz;
+        }
+        {   // Jz: (V x B)_z = Vx By - Vy Bx
+            const double by = 0.5 * (By(i, j, k) + By(i + 1, j, k));
+            const double bx = 0.25 * (Bx(i, j - 1, k) + Bx(i + 1, j - 1, k) + Bx(i, j, k) + Bx(i + 1, j, k));
+            E2(i, j, k) = V20(i, j, k) * by - V21(i, j, k) * bx;
+        }
+        if (form == 1) {
+            // charge form: R_a = rho V_a at the charge (i+1/2, j, k), rho = -div P with the stencil of Hybrid::accumulate,
+            // V the mass-weighted mean of the current nodes around the charge: Jx (i, i+1), Jy (j-1, j), Jz (k-1, k) (the same
+            // weights share the force rho E there; decision 150)
+            double rho = -(P0(i + 1, j, k) - P0(i, j, k)) * ix - (P1(i, j, k) - P1(i, j - 1, k)) * iy;
+            if (!flat) rho -= (P2(i, j, k) - P2(i, j, k - 1)) * iz;
+            const double xa = M0(i, j, k), xb = M0(i + 1, j, k), ya = M1(i, j - 1, k), yb = M1(i, j, k);
+            const double za = flat ? 0.0 : M2(i, j, k - 1), zb = flat ? 0.0 : M2(i, j, k);
+            const double ms = xa + xb + ya + yb + za + zb, r = ms > 0 ? rho / ms : 0.0;
+            double r0 = xa * V00(i, j, k) + xb * V00(i + 1, j, k) + ya * V10(i, j - 1, k) + yb * V10(i, j, k);
+            double r1 = xa * V01(i, j, k) + xb * V01(i + 1, j, k) + ya * V11(i, j - 1, k) + yb * V11(i, j, k);
+            double r2 = xa * V02(i, j, k) + xb * V02(i + 1, j, k) + ya * V12(i, j - 1, k) + yb * V12(i, j, k);
+            if (!flat) {
+                r0 += za * V20(i, j, k - 1) + zb * V20(i, j, k);
+                r1 += za * V21(i, j, k - 1) + zb * V21(i, j, k);
+                r2 += za * V22(i, j, k - 1) + zb * V22(i, j, k);
+            }
+            R0(i, j, k) = r * r0; R1(i, j, k) = r * r1; R2(i, j, k) = r * r2;
+            return;
+        }
+        // dipole form: R_a at the charge position (i+1/2, j, k): Jx(i) has it as its upper charge, Jx(i+1) as its lower; Jy(i, j-1) upper,
+        // Jy(i, j) lower; Jz(i, j, k-1) upper, Jz(i, j, k) lower (Hybrid::accumulate: Px (E(i) - E(i-1)), Py (E(j+1) - E(j)), ...)
+        const double gx0 = P0(i, j, k) * ix, gx1 = P0(i + 1, j, k) * ix;
+        double r0 = V00(i, j, k) * gx0 - V00(i + 1, j, k) * gx1;
+        double r1 = V01(i, j, k) * gx0 - V01(i + 1, j, k) * gx1;
+        double r2 = V02(i, j, k) * gx0 - V02(i + 1, j, k) * gx1;
+        const double gy0 = P1(i, j - 1, k) * iy, gy1 = P1(i, j, k) * iy;
+        r0 += V10(i, j - 1, k) * gy0 - V10(i, j, k) * gy1;
+        r1 += V11(i, j - 1, k) * gy0 - V11(i, j, k) * gy1;
+        r2 += V12(i, j - 1, k) * gy0 - V12(i, j, k) * gy1;
+        if (!flat) {
+            const double gz0 = P2(i, j, k - 1) * iz, gz1 = P2(i, j, k) * iz;
+            r0 += V20(i, j, k - 1) * gz0 - V20(i, j, k) * gz1;
+            r1 += V21(i, j, k - 1) * gz0 - V21(i, j, k) * gz1;
+            r2 += V22(i, j, k - 1) * gz0 - V22(i, j, k) * gz1;
+        }
+        R0(i, j, k) = r0; R1(i, j, k) = r1; R2(i, j, k) = r2;
+    });
+    comm.exchange(d, {&M.mg[0], &M.mg[1], &M.mg[2]});
+    const FV J0 = M.mj[0].view(), J1 = M.mj[1].view(), J2 = M.mj[2].view();
+    for_owned(d, [=] HD(int i, int j, int k) {
+        // the transpose of E0 = (Ex(i) + Ex(i+1)) / 2 at the charges; Et_y at Jy (i+1/2, j+1/2) from the charges (i+1/2, j),
+        // (i+1/2, j+1) (E1 = the mean of the four Ey around the charge), Et_z at Jz likewise
+        J0(i, j, k) = 0.5 * (R0(i - 1, j, k) + R0(i, j, k));
+        J1(i, j, k) = 0.5 * (R1(i, j, k) + R1(i, j + 1, k));
+        J2(i, j, k) = flat ? R2(i, j, k) : 0.5 * (R2(i, j, k) + R2(i, j, k + 1));
+    });
+}
+
+// The filtered medium (decision 137, variant 2b). The field step sees T u and the medium feels T^t Et, so the field work on the
+// medium, sum (T u) . Et = sum u . (T^t Et), is the medium's own work and W + K stays conserved. Et on a transverse component
+// contains the medium current's own source, Et = Et0 - dt/2 (T u): with T non-local this is no longer eliminated per node (as
+// in cur below with kap = 1) but solved with the field unknowns (medium_solve, the blocks su). Et0 as in medium_current_cart.
+void medium_current_cart_filtered(Medium& M, const Domain& d, Comm& comm, const FV Ey, const FV Ez, const FV By, const FV Bz,
+                                  const FV Jx, const FV Jy, const FV Jz, const FV Exs, const FV Bxs) {
+    const double D = d.h[0], iy = 1.0 / d.h[1], iz = 1.0 / d.h[2];
+    const int np = M.filt;
+    if (M.theta != 0.5) throw std::runtime_error("numerics.medium_theta != 0.5: not with the filtered medium (decision 137) yet");
+    Field* const UF[3] = {&M.uf[0], &M.uf[1], &M.uf[2]};
+    Field* const ET[3] = {&M.et[0], &M.et[1], &M.et[2]};
+    {                                                 // T (0, su_y, su_z)
+        const FV S0 = M.su[0].view(), S1 = M.su[1].view(), F0 = M.uf[0].view(), F1 = M.uf[1].view(), F2 = M.uf[2].view();
+        for_owned(d, [=] HD(int i, int j, int k) { F0(i, j, k) = 0; F1(i, j, k) = S0(i, j, k); F2(i, j, k) = S1(i, j, k); });
+        filter_currents_binomial(UF, M.fw, d, comm, np);
+    }
+    {
+        const FV F1 = M.uf[1].view(), F2 = M.uf[2].view();
+        const FV E0 = M.et[0].view(), E1 = M.et[1].view(), E2 = M.et[2].view();
+        for_owned(d, [=] HD(int i, int j, int k) {
+            auto mux = [&](const FV& f, int a, int b, int c) { return 0.5 * (f(a, b, c) + f(a + 1, b, c)); };
+            auto dxm = [&](int b, int c) { return (Exs(i + 1, b, c) - Exs(i, b, c)) / D; };
+            const double psiy = (mux(Bxs, i, j, k) - mux(Bxs, i, j, k - 1)) * iz - Jy(i, j, k);
+            const double psiz = -(mux(Bxs, i, j, k) - mux(Bxs, i, j - 1, k)) * iy - Jz(i, j, k);
+            const double ey = 0.5 * (Ey(i, j, k) + Bz(i, j, k) + Ey(i + 1, j, k) - Bz(i + 1, j, k)) + 0.5 * D * psiy -
+                              0.25 * D * D * (dxm(j + 1, k) - dxm(j, k)) * iy;
+            const double ez = 0.5 * (Ez(i, j, k) - By(i, j, k) + Ez(i + 1, j, k) + By(i + 1, j, k)) + 0.5 * D * psiz -
+                              0.25 * D * D * (dxm(j, k + 1) - dxm(j, k)) * iz;
+            E0(i, j, k) = Exs(i, j, k);
+            E1(i, j, k) = ey - 0.5 * D * F1(i, j, k);
+            E2(i, j, k) = ez - 0.5 * D * F2(i, j, k);
+        });
+        comm.exchange(d, {ET[0], ET[1], ET[2]});
+        filter_binomial_adjoint(ET, M.fw, d, comm, np);
+    }
+    {
+        const FV W0 = M.wp2[0].view(), W1 = M.wp2[1].view(), W2 = M.wp2[2].view();
+        const FV O0 = M.w02[0].view(), O1 = M.w02[1].view(), O2 = M.w02[2].view();
+        const FV N0 = M.nu[0].view(), N1 = M.nu[1].view(), N2 = M.nu[2].view();
+        const FV J0 = M.J[0].view(), J1 = M.J[1].view(), J2 = M.J[2].view();
+        const FV P0 = M.P[0].view(), P1 = M.P[1].view(), P2 = M.P[2].view();
+        const FV U0 = M.u[0].view(), U1 = M.u[1].view(), U2 = M.u[2].view();
+        const FV E0 = M.et[0].view(), E1 = M.et[1].view(), E2 = M.et[2].view();
+        const FV G0 = M.gu[0].view(), G1 = M.gu[1].view();
+        const FV F0 = M.uf[0].view(), F1 = M.uf[1].view(), F2 = M.uf[2].view();
+        for_owned(d, [=] HD(int i, int j, int k) {
+            auto cur = [&](double w, double o, double n, double J, double P, double E) {
+                return w == 0.0 ? 0.0 : (2 * J + D * w * E - D * o * P) / (2 + D * n + 0.5 * D * D * o);
+            };
+            const double ux = cur(W0(i, j, k), O0(i, j, k), N0(i, j, k), J0(i, j, k), P0(i, j, k), E0(i, j, k));
+            const double uy = cur(W1(i, j, k), O1(i, j, k), N1(i, j, k), J1(i, j, k), P1(i, j, k), E1(i, j, k));
+            const double uz = cur(W2(i, j, k), O2(i, j, k), N2(i, j, k), J2(i, j, k), P2(i, j, k), E2(i, j, k));
+            U0(i, j, k) = ux; U1(i, j, k) = uy; U2(i, j, k) = uz;
+            G0(i, j, k) = uy; G1(i, j, k) = uz;
+            F0(i, j, k) = ux; F1(i, j, k) = uy; F2(i, j, k) = uz;
+        });
+        filter_currents_binomial(UF, M.fw, d, comm, np);
+    }
+    const FV F0 = M.uf[0].view(), F1 = M.uf[1].view(), F2 = M.uf[2].view();
+    const FV T0 = M.jt[0].view(), T1 = M.jt[1].view(), T2 = M.jt[2].view();
+    for_owned(d, [=] HD(int i, int j, int k) {
+        T0(i, j, k) = Jx(i, j, k) + F0(i, j, k); T1(i, j, k) = Jy(i, j, k) + F1(i, j, k); T2(i, j, k) = Jz(i, j, k) + F2(i, j, k);
+    });
+}
 // Cart3D: Et0 (the work field without the medium current, decision 81 / src/irip.cpp irip_work_field), then u and jt.
 void medium_current_cart(Medium& M, const Domain& d, const FV Ey, const FV Ez, const FV By, const FV Bz, const FV Jx,
-                         const FV Jy, const FV Jz, const FV Exs, const FV Bxs) {
+                         const FV Jy, const FV Jz, const FV Exs, const FV Bxs, const FV Ex0) {
     const double D = d.h[0], iy = 1.0 / d.h[1], iz = 1.0 / d.h[2];
+    const bool cn = M.theta == 0.5;                    // decision 145: Crank-Nicolson keeps its own arithmetic
+    const double th0 = M.theta, a0 = M.theta_a0;
+    if (!cn && (M.bound || M.mot)) throw std::runtime_error("numerics.medium_theta != 0.5: not with model = bound or hybrid.motional (yet)");
+    if (!cn) medium_theta_alloc(M, d);
+    const FV X0 = cn ? M.wp2[0].view() : M.xq[0].view(), X1 = cn ? M.wp2[1].view() : M.xq[1].view(), X2 = cn ? M.wp2[2].view() : M.xq[2].view();
     const FV W0 = M.wp2[0].view(), W1 = M.wp2[1].view(), W2 = M.wp2[2].view();
     const FV O0 = M.w02[0].view(), O1 = M.w02[1].view(), O2 = M.w02[2].view();
     const FV N0 = M.nu[0].view(), N1 = M.nu[1].view(), N2 = M.nu[2].view();
@@ -248,6 +417,9 @@ void medium_current_cart(Medium& M, const Domain& d, const FV Ey, const FV Ez, c
     const int c = M.bax;
     const FV BN = bnd ? M.bn.view() : W0, BE = bnd ? M.bE.view() : W0, BEs = bnd ? M.bEs.view() : W0;
     const FV B0 = bnd ? M.bu0.view() : W0, BS = bnd ? M.bsg.view() : W0, BU = bnd ? M.bU.view() : W0;
+    const bool mot = M.mot;                            // decision 138: drive E + V x B, convective current mj
+    const FV ME0 = mot ? M.me[0].view() : W0, ME1 = mot ? M.me[1].view() : W0, ME2 = mot ? M.me[2].view() : W0;
+    const FV MJ0 = mot ? M.mj[0].view() : W0, MJ1 = mot ? M.mj[1].view() : W0, MJ2 = mot ? M.mj[2].view() : W0;
     for_owned(d, [=] HD(int i, int j, int k) {
         auto mux = [&](const FV& f, int a, int b, int c) { return 0.5 * (f(a, b, c) + f(a + 1, b, c)); };
         auto dxm = [&](int b, int c) { return (Exs(i + 1, b, c) - Exs(i, b, c)) / D; };
@@ -261,11 +433,38 @@ void medium_current_cart(Medium& M, const Domain& d, const FV Ey, const FV Ez, c
                           0.25 * D * D * (dxm(j + 1, k) - dxm(j, k)) * iy;
         const double ez = 0.5 * (Ez(i, j, k) - By(i, j, k) + Ez(i + 1, j, k) + By(i + 1, j, k)) + 0.5 * D * psiz -
                           0.25 * D * D * (dxm(j, k + 1) - dxm(j, k)) * iz;
-        const double ux = cur(W0(i, j, k), O0(i, j, k), N0(i, j, k), J0(i, j, k), P0(i, j, k), ex, 0.0);
-        const double uy = cur(W1(i, j, k), O1(i, j, k), N1(i, j, k), J1(i, j, k), P1(i, j, k), ey, 1.0);
-        const double uz = cur(W2(i, j, k), O2(i, j, k), N2(i, j, k), J2(i, j, k), P2(i, j, k), ez, 1.0);
+        // with mot the field's own Et is ex - kap dt/2 (u + mj) and the electrons feel Et + me: u from the shifted drive
+        const double ax = mot ? ME0(i, j, k) : 0.0, mx = mot ? MJ0(i, j, k) : 0.0;
+        const double ay = mot ? ME1(i, j, k) - 0.5 * D * MJ1(i, j, k) : 0.0, my = mot ? MJ1(i, j, k) : 0.0;
+        const double az = mot ? ME2(i, j, k) - 0.5 * D * MJ2(i, j, k) : 0.0, mz = mot ? MJ2(i, j, k) : 0.0;
+        auto tcur = [&](const FV& W, const FV& O, const FV& N, const FV& J, const FV& P, double E, double e0, double kap) {
+            const double w = W(i, j, k);
+            return medium_u_theta(medium_theta_cell(th0, a0, w, D), D, w, O(i, j, k), N(i, j, k), J(i, j, k), P(i, j, k), E, e0, kap);
+        };
+        if (!cn) {                                     // decision 145 (no motional, no bound atoms)
+            // E^n at the current (i + 1/2) to fourth order: the work field Et is the field there, and the two-point mean (cos(k dx / 2))
+            // shifted the magnetic diffusion rate by (k dx)^2 / 4 at theta = 1 (S1: -9.5e-3 at 32 cells per wavelength)
+            auto mid = [&](const FV& f) { return (9 * (f(i, j, k) + f(i + 1, j, k)) - (f(i - 1, j, k) + f(i + 2, j, k))) / 16; };
+            const double e0y = mid(Ey), e0z = mid(Ez);
+            const double ux = tcur(W0, O0, N0, J0, P0, ex, Ex0(i, j, k), 0.0);
+            const double uy = tcur(W1, O1, N1, J1, P1, ey, e0y, 1.0);
+            const double uz = tcur(W2, O2, N2, J2, P2, ez, e0z, 1.0);
+            auto cpl = [&](const FV& W, double u, double E, double e0, double kap) {
+                const double w = W(i, j, k);
+                return medium_theta_coupling(medium_theta_cell(th0, a0, w, D), D, w, u, E, e0, kap);
+            };
+            X0(i, j, k) = cpl(W0, ux, ex, Ex0(i, j, k), 0.0);
+            X1(i, j, k) = cpl(W1, uy, ey, e0y, 1.0);
+            X2(i, j, k) = cpl(W2, uz, ez, e0z, 1.0);
+            U0(i, j, k) = ux; U1(i, j, k) = uy; U2(i, j, k) = uz;
+            T0(i, j, k) = Jx(i, j, k) + ux; T1(i, j, k) = Jy(i, j, k) + uy; T2(i, j, k) = Jz(i, j, k) + uz;
+            return;
+        }
+        const double ux = cur(W0(i, j, k), O0(i, j, k), N0(i, j, k), J0(i, j, k), P0(i, j, k), ex + ax, 0.0);
+        const double uy = cur(W1(i, j, k), O1(i, j, k), N1(i, j, k), J1(i, j, k), P1(i, j, k), ey + ay, 1.0);
+        const double uz = cur(W2(i, j, k), O2(i, j, k), N2(i, j, k), J2(i, j, k), P2(i, j, k), ez + az, 1.0);
         U0(i, j, k) = ux; U1(i, j, k) = uy; U2(i, j, k) = uz;
-        T0(i, j, k) = Jx(i, j, k) + ux; T1(i, j, k) = Jy(i, j, k) + uy; T2(i, j, k) = Jz(i, j, k) + uz;
+        T0(i, j, k) = Jx(i, j, k) + ux + mx; T1(i, j, k) = Jy(i, j, k) + uy + my; T2(i, j, k) = Jz(i, j, k) + uz + mz;
         if (!bnd || BN(i, j, k) == 0.0) {
             if (bnd) { BE(i, j, k) = 0; BU(i, j, k) = 0; }
             return;
@@ -291,6 +490,24 @@ void medium_current_cart(Medium& M, const Domain& d, const FV Ey, const FV Ez, c
 }
 
 namespace {
+// theta != 1/2 (decision 145): J^{n+1} = J^n + (u - J^n) / theta; besides dt nu u^2 / wp2 the medium dissipates (exactly, dt Et u - dK - dV)
+// X = the coupling part (set with u, medium_theta_coupling) + (theta - 1/2) (J^{n+1} - J^n)^2 / wp2, per cell and volume
+double commit_theta(const Domain& d, double D, double th0, double a0, const FV W, const FV N, const FV U, const FV J, const FV P,
+                    const double* wt, int c, bool rz, const FV X) {
+    const int nx = d.n[0], ny = d.n[1];
+    const double dv = d.cell_volume();
+    return par_sum(d.owned(), [=] HD(long q) {
+        const int i = int(q % nx), j = int((q / nx) % ny), k = int(q / (long(nx) * ny));
+        const double w = W(i, j, k), u = U(i, j, k), th = medium_theta_cell(th0, a0, w, D);
+        const double dj = (u - J(i, j, k)) / th;
+        J(i, j, k) += dj;
+        P(i, j, k) += D * u;
+        if (w == 0.0) { X(i, j, k) = 0; return 0.0; }
+        const double vol = rz ? wt[c * ny + j] * (k == 0 ? 1.0 : 2.0) : dv;
+        X(i, j, k) += (th - 0.5) * dj * dj / w;
+        return (D * N(i, j, k) * u * u / w + X(i, j, k)) * vol;
+    });
+}
 double commit_comp(const Domain& d, double D, const FV W, const FV N, const FV U, const FV J, const FV P, const double* wt,
                    int c, bool rz) {
     const int nx = d.n[0], ny = d.n[1];
@@ -321,15 +538,32 @@ double energy_comp(const Domain& d, const FV W, const FV O, const FV J, const FV
 
 // RZ: weights[c * nr + j] = the volume of component c at radial index j (the slots of m >= 1
 // carry Re, Im with the weight 2 of the field energy of FieldsRZ: |F_0|^2 + 2 sum |F_m|^2)
+void medium_theta_alloc(Medium& M, const Domain& d) {
+    for (Field& f : M.xq)
+        if (f.size() == 0) { f.resize(d); f.fill(0); }
+}
 void medium_commit(Medium& M, const Domain& d, Comm& comm, const std::vector<double>* weights) {
     Buf<double> wt;
     if (weights) { wt.resize(weights->size()); wt.from_host(weights->data(), 0, weights->size()); }
     double diss = 0;
-    for (int c = 0; c < 3; ++c)
-        diss += commit_comp(d, d.dt(), M.wp2[c].view(), M.nu[c].view(), M.u[c].view(), M.J[c].view(), M.P[c].view(), wt.data(), c,
-                            weights != nullptr);
+    if (M.theta != 0.5) {                              // decision 145
+        medium_theta_alloc(M, d);
+        for (int c = 0; c < 3; ++c)
+            diss += commit_theta(d, d.dt(), M.theta, M.theta_a0, M.wp2[c].view(), M.nu[c].view(), M.u[c].view(), M.J[c].view(),
+                                 M.P[c].view(), wt.data(), c, weights != nullptr, M.xq[c].view());
+    } else
+        for (int c = 0; c < 3; ++c)
+            diss += commit_comp(d, d.dt(), M.wp2[c].view(), M.nu[c].view(), M.u[c].view(), M.J[c].view(), M.P[c].view(), wt.data(), c,
+                                weights != nullptr);
     comm.allreduce_sum(&diss, 1);
     M.dissipated += diss;
+    if (M.mot) {                                       // decision 138: the convective current moves the polarization
+        const double D = d.dt();
+        for (int c = 0; c < 3; ++c) {
+            const FV P = M.P[c].view(), J = M.mj[c].view();
+            for_owned(d, [=] HD(int i, int j, int k) { P(i, j, k) += D * J(i, j, k); });
+        }
+    }
 }
 
 double Medium::energy(const Domain& d, const std::vector<double>* weights) const {
@@ -403,57 +637,89 @@ void lin(long n, double a, const double* x, double b, const double* y, double* o
     par_for(n, [=] HD(long q) { o[q] = a * x[q] + b * y[q]; });
 }
 // the local diagonal of the Ex equation (RZ: Ez) at the positions of component 0
-void diag_kernel(const Domain& d, double D, const FV W, const FV O, const FV N, double* a) {
+void diag_kernel(const Domain& d, double D, double th0, double a0, const FV W, const FV O, const FV N, double* a) {
     const long Nn = d.owned();
     const int nx = d.n[0], ny = d.n[1];
     par_for(Nn, [=] HD(long q) {
         const int i = int(q % nx), j = int((q / nx) % ny), k = int(q / (long(nx) * ny));
+        if (th0 != 0.5) {                              // decision 145: du/dEx = 2 theta D wp2 / den, Ex^{n+1} = 2 mu_t Ex - Ex^n
+            const double w = W(i, j, k), th = medium_theta_cell(th0, a0, w, D);
+            a[q] = 1.0 / (1 + D * D * w * th / (1 / th + D * N(i, j, k) + 0.5 * D * D * O(i, j, k)));
+            a[Nn + q] = 1.0;
+            return;
+        }
         a[q] = 1.0 / (1 + D * D * W(i, j, k) / (2 * (2 + D * N(i, j, k) + 0.5 * D * D * O(i, j, k))));
         a[Nn + q] = 1.0;
+    });
+}
+// nb blocks of the owned cells (the filtered medium adds su_y, su_z to Ex, Bx)
+void packN(const Domain& d, const Field* const* f, int nb, double* v) {
+    for (int b = 0; b < nb; b += 2) pack2(d, *f[b], *f[b + 1], v + b * d.owned());
+}
+void unpackN(const Domain& d, const double* v, double s, Field* const* f, int nb) {
+    for (int b = 0; b < nb; b += 2) unpack2(d, v + b * d.owned(), s, *f[b], *f[b + 1]);
+}
+// the filtered medium: the local part of its own coupling, 1 / (1 + dt/2 du/dEt) on the su blocks (T^t T ~ 1 for smooth fields)
+void diag_u_kernel(const Domain& d, double D, const FV W1, const FV N1, const FV O1, const FV W2, const FV N2, const FV O2, double* a) {
+    const long Nn = d.owned();
+    const int nx = d.n[0], ny = d.n[1];
+    par_for(Nn, [=] HD(long q) {
+        const int i = int(q % nx), j = int((q / nx) % ny), k = int(q / (long(nx) * ny));
+        a[q] = 1.0 / (1 + 0.5 * D * D * W1(i, j, k) / (2 + D * N1(i, j, k) + 0.5 * D * D * O1(i, j, k)));
+        a[Nn + q] = 1.0 / (1 + 0.5 * D * D * W2(i, j, k) / (2 + D * N2(i, j, k) + 0.5 * D * D * O2(i, j, k)));
     });
 }
 void scale_vec(long n, const double* a, const double* x, double* y) { par_for(n, [=] HD(long q) { y[q] = a[q] * x[q]; }); }
 }  // namespace
 
 void medium_solve(Medium& M, const Domain& d, Comm& comm, const MediumOps& ops, const Field& X0, const Field& Y0, double t) {
-    const long N2 = 2 * d.owned();
+    const int nb = M.filt > 0 ? 4 : 2;                 // blocks: Ex, Bx (+ su_y, su_z of the filtered medium)
+    const long N2 = nb * d.owned();
+    Field* const S[4] = {&M.sx, &M.sy, &M.su[0], &M.su[1]};
+    Field* const G[4] = {&M.gx, &M.gy, &M.gu[0], &M.gu[1]};
     const int m = std::max(1, M.restart);
     if (M.x.size() != size_t(N2)) {
         M.x.resize(size_t(N2)); M.w.resize(size_t(N2)); M.z.resize(size_t(N2)); M.adiag.resize(size_t(N2));
         M.have_last = false;
     }
-    if (int(M.V.size()) != m + 2) {
+    if (int(M.V.size()) != m + 2 || M.V[0].size() != size_t(N2)) {
         M.V.clear();
         for (int q = 0; q < m + 2; ++q) M.V.emplace_back(size_t(N2));   // V[0 .. m] the basis, V[m + 1] G(0)
     }
     const double D = d.dt();
-    diag_kernel(d, D, M.wp2[0].view(), M.w02[0].view(), M.nu[0].view(), M.adiag.data());
+    diag_kernel(d, D, M.theta, M.theta_a0, M.wp2[0].view(), M.w02[0].view(), M.nu[0].view(), M.adiag.data());
+    if (nb == 4)
+        diag_u_kernel(d, D, M.wp2[1].view(), M.nu[1].view(), M.w02[1].view(), M.wp2[2].view(), M.nu[2].view(), M.w02[2].view(),
+                      M.adiag.data() + 2 * d.owned());
     double* x = M.x.data();
     double* w = M.w.data();
     double* z = M.z.data();
     double* g0 = M.V[size_t(m + 1)].data();
     const double* ad = M.adiag.data();
     // G(0) and its norm (the scale of the right-hand side)
-    M.sx.fill(0); M.sy.fill(0);
+    for (int b = 0; b < nb; ++b) S[b]->fill(0);
     ops.apply(M.sx, M.sy, M.gx, M.gy);
-    pack2(d, M.gx, M.gy, g0);
+    packN(d, G, nb, g0);
     double bn = std::sqrt(dot(comm, N2, g0, g0));
     // the scale of the right-hand side, at least 1e-4 of the field state: with Ex, Bx ~ 0 (s-pol along x) |G(0)| is round-off of the
     // transport and the relative residual would stall at eps |F| / |G(0)|
     double scale = std::max(bn, 1e-4 * M.fnorm);
     if (!(scale > 0)) scale = 1.0;
-    if (!(M.have_last && M.last_t == t)) pack2(d, X0, Y0, x);   // the start: the old fields (or the last solution of this step)
+    if (!(M.have_last && M.last_t == t)) {                    // the start: the old fields (or the last solution of this step)
+        const Field* const X[4] = {&X0, &Y0, &M.u[1], &M.u[2]};   // su: the last medium current
+        packN(d, X, nb, x);
+    }
     auto prec = [&](const double* v, double* o) {                // o = M^-1 v: the Ex part scaled by 1/diag, the vacuum solves
         scale_vec(N2, ad, v, o);
-        unpack2(d, o, 1.0, M.gx, M.gy);
+        unpackN(d, o, 1.0, G, nb);
         ops.precond(M.gx, 0);
         ops.precond(M.gy, 1);
-        pack2(d, M.gx, M.gy, o);
+        packN(d, G, nb, o);
     };
     auto matvec = [&](const double* v, double* o) {              // o = A v = v - (G(s v) - G(0)) / s
-        unpack2(d, v, scale, M.sx, M.sy);
+        unpackN(d, v, scale, S, nb);
         ops.apply(M.sx, M.sy, M.gx, M.gy);
-        pack2(d, M.gx, M.gy, o);
+        packN(d, G, nb, o);
         lin(N2, 1.0 / scale, g0, -1.0 / scale, o, o);             // (G(0) - G(s v)) / s
         axpy(N2, 1.0, v, o);
     };
@@ -463,10 +729,10 @@ void medium_solve(Medium& M, const Domain& d, Comm& comm, const MediumOps& ops, 
     double res = 0;
     for (;;) {
         // r = G(x) - x
-        unpack2(d, x, 1.0, M.sx, M.sy);
+        unpackN(d, x, 1.0, S, nb);
         ops.apply(M.sx, M.sy, M.gx, M.gy);
         double* v0 = M.V[0].data();
-        pack2(d, M.gx, M.gy, v0);
+        packN(d, G, nb, v0);
         axpy(N2, -1.0, x, v0);
         const double beta = std::sqrt(dot(comm, N2, v0, v0));
         res = beta / scale;
@@ -511,7 +777,7 @@ void medium_solve(Medium& M, const Domain& d, Comm& comm, const MediumOps& ops, 
         prec(w, z);
         axpy(N2, 1.0, z, x);
     }
-    unpack2(d, x, 1.0, M.sx, M.sy);
+    unpackN(d, x, 1.0, S, nb);
     M.have_last = true;
     M.last_t = t;
     MediumStats& st = M.stats;

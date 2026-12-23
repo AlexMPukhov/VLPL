@@ -18,6 +18,11 @@ numbers: `research/o6_mover/` (README.md). Roadmap track O, item O6.
   2.745564; M4 2D, 40 n_c, 1 keV, dx/lD = 14, dy = 3.4 dx, 300 steps, no filter: implicit dE/E 2.5e-14, dK/K -0.025 (the initial
   exchange with the field noise), explicit +4.2e-2; M5 config. tests/mpi.sh: the streaming plasma with the mover, periodic and open x,
   1 vs 8 ranks.
+- Order-independent deposits (2026-12-06, decision 133): the current of the particle pass and the wp^2 of the preconditioner
+  are added as 128-bit fixed-point integers (src/fixed_sum.hpp: exact sums in any thread order, converted to double after the
+  pass), and the norms and dot products of the solve use par_sum over fixed blocks. A Cartesian run gives the same bits with
+  any number of OpenMP threads (M8: 2D and 3D, 1 thread vs all threads). Before, the atomic double additions made two
+  identical runs differ from the first step on. RZ still adds atomically.
 
 ## Physics and equations
 Goal: no grid heating at unresolved Debye lengths and no omega_p dt < 2 limit in solid-density plasma (CHF, TNSA), RZ and Cart3D,
@@ -125,6 +130,31 @@ D. Stay explicit: shape >= 2, filter, rz_gather = matched / energy (decisions 64
   axis, +13 % / +10 % total energy, implicit 1e-8): TE / J_phi, m >= 1, the filter or the pusher must take part (a hint for the
   axis-instability work).
 - Filters: a current filter between deposit and field step breaks the transpose unless the gather applies the adjoint filter
-  (the projection filters of decisions 69/70 are symmetric in the energy norm: apply them to Et as well).
+  (the projection filters of decisions 69/70 are symmetric in the energy norm: apply them to Et as well). Done for the binomial
+  filter in Cart3D and 2D: section "Current filter".
+
+## Current filter (decision 137, 2026-12-11)
+`numerics.filter_passes = N` with `filter = binomial` (also filter_compensate, filter_flat). Per iteration: irip_trial gives Et
+from the iterate x; Et <- T^t Et (filter_binomial_adjoint); the particle pass deposits J_d; J_d <- T J_d
+(filter_currents_binomial on three fields); residual P (T J_d - x). The commit steps the fields with T J_d. Energy: the field
+loses dt sum (T J_d) . Et, the particles gain dt sum J_d . T^t Et, the same. Gauss law: D T J = T D J, with the diagnostics'
+charge T rho (filter_rho_cart), as for the explicit filter. T^t differs from T only at an open edge: the longitudinal step
+S_a changes the faces between two Gauss nodes from all faces next to a Gauss node, its transpose reads only those faces and
+changes all. Tests: M10 the identity sum (T J) . E = sum J . (T^t E) with random fields (2D x, y open; 3D x, z open; 2 passes,
+compensator, flat factor L = 3); M11 W + K and the Gauss law of the mover with 2 passes (2D, 3D periodic; 2D open x).
+Results (a cluster node, build 2026-12-11 09:38, suite 839 ok / 0 FAIL): M10 |(T J) . E - J . (T^t E)| / |J|^2 <= 2.1e-17 in all six
+cases while T changes J by 79 - 93 %; M11 max |E/E0 - 1| 2.0e-14 (2D periodic), 6.0e-15 (3D periodic), 4.7e-13 (2D open x), Gauss
+<= 1.2e-14, 26 - 28 Anderson iterations per step.
+With hybrid markers the medium force uses T^t E as well (2026-12-12, test H5d; the explicit pusher with the filter stays refused).
+Variant 2b (2026-12-12): the Drude medium of the markers is filtered like the particles. Its current u enters the field step
+as T u and its equation sees T^t Et; the Gauss law gets T(-div P). Without the filter the transverse self term of the medium
+is local (Et_y = Et0_y - dt/2 u_y, eliminated cell by cell); with T it couples neighbours, so u_y, u_z (2D) join Ex, Bx as
+unknowns of the medium GMRES (medium_solve with nb = 4, medium_current_cart_filtered, a diagonal preconditioner
+1/(1 + dt^2 w / (2 (2 + dt nu + dt^2 w0 / 2))) on u). The medium energy exchange is then dt sum (T u) . Et = dt sum u . T^t Et,
+as for the particles. Test M12: a Drude slab (density 20, step in y) in the hot plasma of M11, 2 passes, medium_tol 1e-13:
+W + K + medium energy + heat to 2.5e-14 (2D periodic) and 5.0e-13 (2D open x), Gauss law 9.8e-15 / 3.8e-15, 12.5 GMRES
+iterations per medium solve, 26.6 mover iterations per step. Suite on 3b378f1 (a cluster node): 845 ok / 0 FAIL.
+An unfiltered medium next to filtered particles gains energy through the medium force on the markers, driven by the unscreened
+near-Nyquist charge of the frozen polarization (decision 137).
 - Laser/TFSF/CPML/window: the work identity with sources and absorbers is W^{n+1} - W^n = -dt J . Et + boundary terms; the mover
   needs only Et, so these carry over, but each has to be checked.

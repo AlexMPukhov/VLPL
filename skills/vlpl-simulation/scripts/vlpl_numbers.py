@@ -126,7 +126,7 @@ def main():
         print("transverse grid:  dy = dz = %.4g um, ny = nz = %d (%.4g um = 6 w0 + ...; add pml or widen for an unguided pulse)"
               % (dy, ny, ny * dy))
         print("    explicit condition dx^2 (1/dy^2 + 1/dz^2) + (omega_p dt)^2 / 4 = %.3g (< 1 needed)" % cour)
-        print("solver:  numerics.solver = %s" % ("rip_cc" if explicit else "irip  (ny, nz powers of two; MPI ranks along x only)"))
+        print("solver:  numerics.solver = %s" % ("rip_cc" if explicit else "irip  (ny, nz powers of two; MPI ranks along y, z with grid.mpi_y, grid.mpi_z)"))
         print("particles: ppc_x = ppc_y = ppc_z = 1, numerics.shape = 2")
         ncell = nx * ny * ny
         npart = ncell * 2

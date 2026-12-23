@@ -41,7 +41,7 @@ grid {
 Supported in the first version: rip_cc and irip, shapes 1-3, the current filter, periodic / open / absorbing x,
 periodic or CPML y, lasers through the left edge or a TFSF plane (`tfsf_incident = grid | modes`), the moving window,
 species with slabs, ramps and density functions (z ignored), `diagnostic` blocks, xflux, openPMD output and
-checkpoints (as Cart3D with nz = 1), MPI along x and y (irip: along x only, as in 3D).
+checkpoints (as Cart3D with nz = 1), MPI along x and y (irip: along y only if `grid.mpi_y` is given).
 Refused with a message: solver = yee, block `side`, laser files, lasers with waist_z, mode_p or mode_l, self_field,
 ppc_z, zmin, zmax, nz, mpi_z, boundary_z.
 

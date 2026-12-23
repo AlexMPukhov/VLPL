@@ -70,6 +70,7 @@ double recurrence_wdt(Fields& f, Comm& comm, int steps, double& res) {
 //     transverse eigenvalue Lam = (2/hy)^2 sin^2(m pi hy / 2a) + (2/hz)^2 sin^2(n pi hz / 2b): exact (round-off). The
 //     continuum cutoff (m pi / a)^2 + (n pi / b)^2 is approached to second order (printed).
 void rect_pipe(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     double worst = 0, wres = 0, last = 0, lastp = 0;
     for (int te = 0; te < 2; ++te)
         for (int kxm = 0; kxm < 2; ++kxm) {
@@ -139,6 +140,7 @@ double peak_wdt(const std::vector<double>& a, double w0) {
 // S2. Round pipe of radius R (staircase), kx = 0: the TM01 and TE11 cutoffs against j01 / R and j'11 / R. The staircase
 //     error is first order in h / R; checked at R / h = 8, 16, 32 (both must fall; TM01 below 1.2 %, TE11 below 2.5 % at 32).
 void round_pipe(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     const double j01 = 2.404825557695773, j11p = 1.841183781340659;
     std::string info;
     bool ok = true;
@@ -196,6 +198,7 @@ void round_pipe(Comm& comm) {
 // S3. Normal incidence on the x faces of a metal slab (ky = kz = 0): the dispersionless transport reflects exactly, the
 //     reflected pulse is the mirror image about the face column with E reversed (round-off); nothing enters the slab.
 void x_face(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     Domain d = box3(comm, 300, 4, 4, 0.5, 0.6, 0.6);
     const int I1 = 140, I2 = 180;                   // the slab columns [I1, I2]
     char t[128];
@@ -376,6 +379,7 @@ Pt matrix(Pt p, double K, double L) {
     return {p.y + p.yp * L, p.yp};
 }
 void fodo(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     const double ux = 2000, ell = 1000, G = 5.78e-3, x0 = 50.7, gap = 137.3, yc = 8, zc = 8;
     std::vector<Quad> Q;
     for (int q = 0; q < 4; ++q) {

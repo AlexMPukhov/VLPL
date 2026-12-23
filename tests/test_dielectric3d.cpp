@@ -40,6 +40,7 @@ double max_abs_diff(const Field& a, const Field& b, double* scale) {
 // E1. Fields only, periodic box, random fields, a sphere (eps 2.5) and a tilted slab (eps 3.8) with cut cells, 400 steps: div D
 //     (gauss_residual with rho = 0) unchanged to round-off, the energy (E.D + B^2) / 2 bounded; 3D and 2D.
 void gauss_energy(Comm& comm, bool flat) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     const int nx = 32, ny = 16, nz = 16;
     const double hx = 0.1, hy = 0.15, hz = 0.15;
     Domain d = box(comm, nx, ny, nz, hx, hy, hz, flat);
@@ -205,9 +206,9 @@ void fresnel_oblique(Comm& comm, bool p) {
 //     the Gauss law div D - rho at round-off and no growth at the front edge (the front layer and the entry of decision 100); a
 //     bunch loaded inside the front layer is warned (decision 100).
 void window_deck(Comm& comm) {
-    const char* path = "diel3_win_tmp.deck";
+    const std::string path = tmp_deck("diel3_win_tmp.deck");
     auto run = [&](double xb, double t_ps, double& gmax, double& w1, double& w2) {
-        if (comm.rank == 0) {
+        {
             std::ofstream f(path);
             f << "grid {\n lambda0 = 100 um\n geometry = cartesian2d\n nx = 600\n ny = 80\n dx = 0.4 um\n dy = 0.5 um\n"
                  " boundary_x = open\n t_end = " << t_ps << " ps\n}\nnumerics {\n solver = rip_cc\n}\n"
@@ -236,7 +237,7 @@ void window_deck(Comm& comm) {
             }
         }
         comm.barrier();
-        if (comm.rank == 0) std::remove(path);
+        std::remove(path.c_str());
         return std::make_pair(w0, sim.front_layer_warnings);
     };
     double g, w1, w2, g2, a, b;

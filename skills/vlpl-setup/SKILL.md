@@ -90,9 +90,10 @@ build/vlpl my.deck --restart latest               # continue from the newest che
 ```
 
 - **Threads and ranks:** `OMP_NUM_THREADS` threads per rank; ranks x threads = the cores of the job. Cartesian
-  3D decomposes along x, y, z (`grid.mpi_x`, `grid.mpi_y`, `grid.mpi_z`, 0 = automatic), 2D along x and y, RZ along z
-  only (`grid.mpi_z`). **The implicit solver (`numerics.solver = irip`) decomposes along x only** (RZ: along z):
-  leave the automatic choice or set `grid.mpi_y=1 grid.mpi_z=1`.
+  3D decomposes along x, y, z (`grid.mpi_x`, `grid.mpi_y`, `grid.mpi_z`, 0 = automatic; a thin axis is left whole when
+  the balanced split would give it fewer cells per rank than the guard width), 2D along x and y, RZ along z
+  only (`grid.mpi_z`). **The implicit solver (`numerics.solver = irip`) decomposes along x, and along y and z when `grid.mpi_y`,
+  `grid.mpi_z` are given (RZ: along z)**: automatic = x only; on many cores keep mpi_x <= ~32 and put the rest along y and z.
 - **GPU:** `build-gpu/vlpl my.deck` uses the first GPU; with `mpirun -np P build-gpu-mpi/vlpl` every rank takes
   the GPU "local rank modulo the number of GPUs of its node": start as many ranks per node as it has GPUs.
 - **Results do not depend on the backend:** MPI runs reproduce the single-rank run to round-off (the initial

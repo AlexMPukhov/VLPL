@@ -29,9 +29,10 @@
 // 75): the incident grid runs o5 too; its Ex*, Bx* get the closure, and the Cx stencil of the main grid across the plane
 // gets the incident value of the far cell (Tfsf::o5_fix). The exact plane waves (side tube, tfsf_incident = modes; decision
 // 76) carry the closure in their one-step matrix; the tube corrects the closed Ex*, Bx* by [in] c I - C(chi_in I).
-// MPI: ranks along x only (y, z planes whole on every rank for the DFT); the systems along x are solved
-// by the partition method (xlines::solve_lines, src/xlines.hpp). x periodic or open (laser, window: the hooks and guards of
-// RIP-CC); y, z periodic so far (PML follows).
+// MPI: ranks along x (decision 39), y and z (decision 144). The systems along x are solved by the partition method
+// (xlines::solve_lines, src/xlines.hpp); with ranks along y or z the transforms run after all-to-alls among the ranks of
+// each x slab (xlines::to_modes, src/ysplit.cpp), so that each rank holds a block of modes for its x slab.
+// x periodic or open (laser, window: the hooks and guards of RIP-CC); y, z periodic or CPML (decision 41).
 #include "fields.hpp"
 #include <cmath>
 #include "irip.hpp"
@@ -40,6 +41,8 @@
 #include "side.hpp"
 #include "tfsf.hpp"
 #include "xlines.hpp"
+#include "ysplit.hpp"
+#include "prof.hpp"
 #include <stdexcept>
 
 namespace {
@@ -148,78 +151,91 @@ struct O5Coef {
     }
 };
 
+// The transforms between the owned cells and the modes of the x solve (xlines::to_modes, src/ysplit.cpp; decision 144 with
+// ranks along y) in the basis of this kind: the DFT, or on a pml axis the eigenbasis of the stretched operator
+void to_modes(IripWork& W, const Domain& d, Comm& comm, int kind) {
+    xlines::to_modes(W, d, comm, W.dense[1] ? W.Vi[kind][1].data() : nullptr, W.dense[2] ? W.Vi[kind][2].data() : nullptr);
+}
+void from_modes(IripWork& W, const Domain& d, Comm& comm, int kind) {
+    xlines::from_modes(W, d, comm, W.dense[1] ? W.V[kind][1].data() : nullptr, W.dense[2] ? W.V[kind][2].data() : nullptr);
+}
+
 // O5: Ex* <- Cx C_perp Ex* on the owned cells (guards valid on entry; the guards of an open x edge stay 0), then exchanged.
 // C_perp per mode in the transverse basis of the solve of this kind (0: Ex*, 1: Bx*; the DFT, or on a pml axis the eigenbasis of
 // the stretched operator), also in 2D (the capped factor, decision 77, is no stencil)
 void o5_closure(IripWork& W, const Domain& d, Comm& comm, Field& f, int kind, bool cx = true) {
     const double D = d.h[0];
     const bool dy = W.dense[1], dz = W.dense[2];
+    const int nx = d.n[0], ny = d.n[1], Ny = d.N[1], Nz = d.N[2];
+    const double hy = d.h[1], hz = d.h[2];
+    const double norm = 1.0 / ((dy ? 1.0 : double(Ny)) * (dz ? 1.0 : double(Nz)));
+    const double* ly = dy || dz ? W.lam[kind][1].data() : nullptr;
+    const double* lz = dy || dz ? W.lam[kind][2].data() : nullptr;
+    const FV F = f.view();
     {
-        const int nx = d.n[0], ny = d.n[1], nz = d.n[2];
-        const double hy = d.h[1], hz = d.h[2];
-        const double norm = 1.0 / ((dy ? 1.0 : double(ny)) * (dz ? 1.0 : double(nz)));
-        const double* ly = dy || dz ? W.lam[kind][1].data() : nullptr;
-        const double* lz = dy || dz ? W.lam[kind][2].data() : nullptr;
-        const FV F = f.view();
         double* w = W.w.data();
-        double* t = W.t.data();
-        const double* ty = W.twy.data();
-        const double* tz = W.twz.data();
         for_owned(d, [=] HD(int i, int j, int k) {
             const long q = 2 * ((long(k) * ny + j) * nx + i);
             w[q] = cx ? F(i, j, k) - (F(i + 1, j, k) - 2 * F(i, j, k) + F(i - 1, j, k)) / 3 : F(i, j, k); w[q + 1] = 0;
         });
-        xlines::transform_y(w, t, nx, ny, nz, dy ? W.Vi[kind][1].data() : nullptr, ty, -1);
-        xlines::transform_z(w, t, nx, ny, nz, dz ? W.Vi[kind][2].data() : nullptr, tz, -1);
-        for_owned(d, [=] HD(int i, int j, int k) {           // j, k: the mode (qy, qz)
-            const long q = 2 * ((long(k) * ny + j) * nx + i);
+    }
+    to_modes(W, d, comm, kind);
+    {
+        double* w = W.w.data();
+        const int nqy = W.ys.nqy, qy0 = W.ys.qy0, qz0 = W.ys.qz0;
+        par_for(W.ys.nm() * nx, [=] HD(long q) {             // the mode (qy, qz) of the line q / nx
+            const long m = q / nx;
+            const int j = qy0 + int(m % nqy), k = qz0 + int(m / nqy);
             double a, b;
             if (ly) { a = ly[j]; b = lz[k]; }
             else {
-                const double sy = sin(M_PI * j / ny), sz = sin(M_PI * k / nz);
+                const double sy = sin(M_PI * j / Ny), sz = sin(M_PI * k / Nz);
                 a = 4 * sy * sy / (hy * hy); b = 4 * sz * sz / (hz * hz);
             }
             const double c = norm * o5_gperp(D, hy, hz, a, b);
-            w[q] *= c; w[q + 1] *= c;
+            w[2 * q] *= c; w[2 * q + 1] *= c;
         });
-        xlines::transform_z(w, t, nx, ny, nz, dz ? W.V[kind][2].data() : nullptr, tz, +1);
-        xlines::transform_y(w, t, nx, ny, nz, dy ? W.V[kind][1].data() : nullptr, ty, +1);
-        for_owned(d, [=] HD(int i, int j, int k) { F(i, j, k) = w[2 * ((long(k) * ny + j) * nx + i)]; });
-        comm.exchange(d, {&f});
     }
+    from_modes(W, d, comm, kind);
+    {
+        const double* w = W.w.data();
+        for_owned(d, [=] HD(int i, int j, int k) { F(i, j, k) = w[2 * ((long(k) * ny + j) * nx + i)]; });
+    }
+    comm.exchange(d, {&f});
 }
 
-// (I - D^2/4 mu_x^2 Lap_perp) X = R in place on the owned cells of r (periodic box; x may be split
-// over ranks, y and z not). O5: (I - D^2/4 mu_x^2 Cx Lap_perp C_perp) X = R.
+// (I - D^2/4 mu_x^2 Lap_perp) X = R in place on the owned cells of r (periodic box; x, y and z may be
+// split over ranks). O5: (I - D^2/4 mu_x^2 Cx Lap_perp C_perp) X = R.
 void solve(IripWork& W, const Domain& d, Comm& comm, Field& r, int kind, bool o5) {
-    const int nx = d.n[0], ny = d.n[1], nz = d.n[2];
+    const int nx = d.n[0], ny = d.n[1], Ny = d.N[1], Nz = d.N[2];
     const double D = d.h[0], hy = d.h[1], hz = d.h[2];
     const FV R = r.view();
-    double* w = W.w.data();
-    double* t = W.t.data();
-    const double* ty = W.twy.data();
-    const double* tz = W.twz.data();
-    for_owned(d, [=] HD(int i, int j, int k) {
-        const long q = 2 * ((long(k) * ny + j) * nx + i);
-        w[q] = R(i, j, k); w[q + 1] = 0;
-    });
-    // forward transforms along y (lines over i, k) and z (lines over i, j): the DFT, or on a pml axis
-    // the dense eigenbasis (real matrices on the complex lines)
+    {
+        double* w = W.w.data();
+        for_owned(d, [=] HD(int i, int j, int k) {
+            const long q = 2 * ((long(k) * ny + j) * nx + i);
+            w[q] = R(i, j, k); w[q + 1] = 0;
+        });
+    }
+    to_modes(W, d, comm, kind);
     const bool dy = W.dense[1], dz = W.dense[2];
     const double* ly = dy || dz ? W.lam[kind][1].data() : nullptr;
     const double* lz = dy || dz ? W.lam[kind][2].data() : nullptr;
-    xlines::transform_y(w, t, nx, ny, nz, dy ? W.Vi[kind][1].data() : nullptr, ty, -1);
-    xlines::transform_z(w, t, nx, ny, nz, dz ? W.Vi[kind][2].data() : nullptr, tz, -1);
     // per mode (qy, qz) the system along x, b x + s (x_- + x_+) = r: cyclic (periodic x, Sherman-Morrison)
-    // or with zeros outside (open x: the guards of Ex*, Bx* are 0 at an open edge)
-    if (o5) {
-        xlines::solve_lines(W, d, comm, O5Coef{ny, nz, D, hy, hz, ly, lz, d.periodic[0], 0});
-        xlines::solve_lines(W, d, comm, O5Coef{ny, nz, D, hy, hz, ly, lz, d.periodic[0], 1});
-    } else xlines::solve_lines(W, d, comm, IripCoef{ny, nz, D, hy, hz, ly, lz, d.periodic[0]});
-    // back along z and y, the real part / (ny nz) (the DFT axes only)
-    xlines::transform_z(w, t, nx, ny, nz, dz ? W.V[kind][2].data() : nullptr, tz, +1);
-    xlines::transform_y(w, t, nx, ny, nz, dy ? W.V[kind][1].data() : nullptr, ty, +1);
-    const double norm = 1.0 / ((dy ? 1.0 : double(ny)) * (dz ? 1.0 : double(nz)));
+    // or with zeros outside (open x: the guards of Ex*, Bx* are 0 at an open edge); m: the rank's modes (src/ysplit.hpp)
+    {
+        PROF_SCOPE("irip.xsolve");
+        const xlines::YSplit& S = W.ys;
+        auto map = [&](auto c) { return xlines::ModeMap<decltype(c)>{c, S.nqy, S.qy0, S.qz0, Ny}; };
+        if (o5) {
+            xlines::solve_lines(W, d, comm, map(O5Coef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0], 0}), S.nm());
+            xlines::solve_lines(W, d, comm, map(O5Coef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0], 1}), S.nm());
+        } else xlines::solve_lines(W, d, comm, map(IripCoef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0]}), S.nm());
+    }
+    // back along z and y, the real part / (Ny Nz) (the DFT axes only)
+    from_modes(W, d, comm, kind);
+    const double norm = 1.0 / ((dy ? 1.0 : double(Ny)) * (dz ? 1.0 : double(Nz)));
+    const double* w = W.w.data();
     for_owned(d, [=] HD(int i, int j, int k) { R(i, j, k) = w[2 * ((long(k) * ny + j) * nx + i)] * norm; });
 }
 }  // namespace
@@ -280,15 +296,15 @@ static void mean_b(const Domain& d, const FV Bx, const FV By, const FV Bz, const
 void irip_step_impl(Fields& F, const Domain& d, Comm& comm, const BoundaryHooks& hooks, double t, Field* et, Field* bb) {
     Pml* P = F.pml;
     if (!F.irip) {
-        bool ok = comm.dims[1] == 1 && comm.dims[2] == 1 && d.n[0] >= 3;
+        bool ok = d.n[0] >= 3;
         for (int a = 1; a < 3; ++a) ok = ok && (d.periodic[a] || (P && P->cfg.on[a]));
-        if (!ok) throw std::runtime_error("iRIP: y and z periodic or pml, ranks along x only, nx >= 3 per rank");
+        if (!ok) throw std::runtime_error("iRIP: y and z periodic or pml, nx >= 3 per rank");
         if (F.o5 && (F.side || F.tfsf) && !d.o5)
             throw std::runtime_error("numerics.closure = o5 with a TFSF source: the domain must carry o5 (Simulation)");
         auto W = std::make_shared<IripWork>();
         W->rE.resize(d); W->rB.resize(d);
         if (F.o5 && F.side) { W->sE.resize(d); W->sB.resize(d); }
-        W->resize(d);
+        W->setup(d, comm);                           // collective; decision 144: the layouts with ranks along y, z
         if (P && (P->cfg.on[1] || P->cfg.on[2]))           // eigenbases of the pml axes, DFT eigenvalues else
             for (int a = 1; a < 3; ++a)
                 for (int kind = 0; kind < 2; ++kind) {
@@ -298,9 +314,9 @@ void irip_step_impl(Fields& F, const Domain& d, Comm& comm, const BoundaryHooks&
                         W->dense[a] = true;
                         W->V[kind][a].upload(V); W->Vi[kind][a].upload(Vi);
                     } else {
-                        lam.resize(size_t(d.n[a]));
-                        for (int q = 0; q < d.n[a]; ++q) {
-                            const double sq = std::sin(M_PI * q / d.n[a]);
+                        lam.resize(size_t(d.N[a]));       // the global axis: with ranks along y n[1] is a part of it
+                        for (int q = 0; q < d.N[a]; ++q) {
+                            const double sq = std::sin(M_PI * q / d.N[a]);
                             lam[size_t(q)] = 4 * sq * sq / (d.h[a] * d.h[a]);
                         }
                     }
@@ -347,9 +363,11 @@ void irip_step_impl(Fields& F, const Domain& d, Comm& comm, const BoundaryHooks&
         auto prepare = [&](const Field& X, const Field& Y) {
             box_means(d, Ex, Bx, X.view(), Y.view(), Exs, Bxs);
             comm.exchange(d, {&F.exs_, &F.bxs_});
-            medium_current_cart(M, d, Ey, Ez, By, Bz, Jx, Jy, Jz, Exs, Bxs);
+            if (M.filt > 0) medium_current_cart_filtered(M, d, comm, Ey, Ez, By, Bz, Jx, Jy, Jz, Exs, Bxs);   // decision 137, 2b
+            else medium_current_cart(M, d, Ey, Ez, By, Bz, Jx, Jy, Jz, Exs, Bxs, Ex);   // Ex: still Ex^n here
             comm.exchange(d, {&M.jt[0], &M.jt[1], &M.jt[2]});
         };
+        if (M.mot) medium_motional(M, d, comm, Bx, By, Bz);   // decision 138: me, mj from B^n, P^n
         MediumOps ops;
         ops.apply = [&](Field& X, Field& Y, Field& gx, Field& gy) {
             prepare(X, Y);

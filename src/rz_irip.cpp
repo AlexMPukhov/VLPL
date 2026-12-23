@@ -497,7 +497,7 @@ void rz_irip_step(FieldsRZ& f, Comm& comm, double t) {
             rz_box_means(cells, nz, nr, Ez, Bz, Xf.view(), Yf.view(), Exs, Bxs);
             comm.exchange(d, {&f.exs_, &f.bxs_});
             medium_current_rz(Md, d, f.grid().view(), f.modes(), f.er.view(), f.ep.view(), f.br.view(), f.bp.view(), f.jz.view(),
-                              f.jr.view(), f.jp.view(), Exs, Bxs);
+                              f.jr.view(), f.jp.view(), Exs, Bxs, Ez);   // Ez: still Ez^n here
             comm.exchange(d, {&Md.jt[0], &Md.jt[1], &Md.jt[2]});
         };
         auto pass_jt = [&](Field& oz, Field& ob) {   // the pass with the total current (particles + medium)

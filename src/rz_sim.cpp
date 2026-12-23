@@ -265,7 +265,9 @@ void Simulation::setup_rz() {
     set_quadrupoles(cfg.quads);                    // external quadrupoles in the push (external.hpp; RZ axes z, x, y)
     if (cfg.metal_rz.on) {                            // conductors depending on phi (docs/specs/rz_metal_phi.md)
         rz->set_metal_phi(std::make_shared<MetalPhi>(cfg.metal_rz, dom, cfg.modes, rz->grid().r));
-        if (cfg.metal_rz.spectral && rz->metal_phi->has_phi_surfaces() && comm.rank == 0)
+        // has_phi_surfaces sees this rank's columns only: the warning is decided over all ranks
+        const bool phs = comm.allreduce_max(rz->metal_phi->has_phi_surfaces() ? 1.0 : 0.0) > 0;
+        if (cfg.metal_rz.spectral && phs && comm.rank == 0)
             std::fprintf(stderr, "warning: metal.phi_derivative = spectral with a mask that depends on phi: the TE fields at phi "
                          "surfaces are wrong (decision 103); use the default phi_derivative = difference\n");
         if (comm.rank == 0) std::printf("%s", rz->metal_phi->describe().c_str());

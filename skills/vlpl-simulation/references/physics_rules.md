@@ -48,8 +48,8 @@ is a slab: totals are per `grid.dz` of thickness, self-focusing and wake amplitu
   `numerics.rz_axis_cut` > 0 removes the growth with the mode number.
 - The implicit solver (`irip`) has no such limit: only omega_p dt < 2 at the peak density. Its cost per step is
   higher (two passes of the field step plus a transverse transform; in Cartesian geometry the transform is fast
-  only when `grid.ny` and `grid.nz` are powers of two, and an axis with CPML uses a dense transform), and it
-  decomposes over MPI ranks along x (RZ: z) only. If the explicit condition holds with the cells the physics
+  only when `grid.ny` and `grid.nz` are powers of two, and an axis with CPML uses a dense transform), and with
+  MPI ranks along y or z it adds all-to-all exchanges. If the explicit condition holds with the cells the physics
   needs, take the explicit solver.
 
 Rule of thumb: first choose the cells from the physics (section 3). If then h_perp >= 1.5 h_x (RZ: dr >= 4 dz with

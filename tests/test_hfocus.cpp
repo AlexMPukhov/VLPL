@@ -18,7 +18,7 @@ std::vector<double> read_maps(const std::string& dir) {
 }
 
 Config run_deck(Comm& comm, const std::string& text, const std::function<void(Simulation&)>& after_step) {
-    const char* path = "hfocus_test_tmp.deck";
+    const std::string path = tmp_deck("hfocus_test_tmp.deck");
     { std::ofstream f(path); f << text; }
     Config c = Config::from_deck(Deck::read(path));
     Simulation sim(c, comm);
@@ -91,7 +91,7 @@ void test_hfocus(Comm& comm) {
     // (a) the maps at nodes against the host replay of the grid's field (Ex, Ey and Ez averaged to the node): exact;
     // (b) the fluence at every node against a0^2 int g^2 sin^2 dt = a0^2 (tau / 2) sqrt(pi / (4 ln 2)) (the filter's
     // |H|^2 over the spectrum of the 6 fs pulse: 3e-3 low), the peak against a0^2 (the filter's phase: 4 % low).
-    {
+    if (comm.size == 1) {   // the host replay reads the grid at whole-box indices and r0.bin: the map region on one rank
         const std::string deck = R"(
 grid {
   geometry = cartesian2d
@@ -156,7 +156,7 @@ output { dir = hfocus_test_out
     // H3: RZ, a Gaussian beam (2 modes, polarised along x) through its focus: the maps at phi = 0 and pi/2 against
     // the host replay of the Cartesian field from rz_gather_point (E_r interpolated linearly to the node), on the axis
     // and off it. Exact up to round-off: the rotation by phi commutes with the filter and leaves |E|^2 unchanged.
-    {
+    if (comm.size == 1) {   // as H2: whole-box indices, the maps of rank 0
         const std::string deck = R"(
 grid {
   geometry = rz

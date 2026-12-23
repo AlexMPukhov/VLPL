@@ -1,0 +1,44 @@
+# Timing deck of iRIP with ranks along x and y (decision 144, bench/irip_xy/README.md): a dense, warm plasma slab filling a
+# box with h_perp = c dt / 2 (beyond RIP-CC's Courant limit, the iRIP use case), periodic y, z (powers of two: radix-2 DFT),
+# open x. 512 x 256 x 256 cells = 33.5 M; the elongated box: grid.nx=2048 grid.ny=128 grid.nz=128 (the same cells).
+# Ranks per axis on the command line: grid.mpi_x=P grid.mpi_y=1 (x only), or P/q and q.
+grid {
+  lambda0    = 1 um
+  nx         = 512
+  ny         = 256
+  nz         = 256
+  dx         = 0.1 um          # c dt = dx; k0 dx = 0.63
+  dy         = 0.05 um
+  dz         = 0.05 um
+  boundary_x = open
+  t_end      = 4.4 fs          # 13 steps
+}
+numerics {
+  solver = irip
+  shape  = 2
+}
+species electrons {
+  charge  = -1
+  mass    = 1
+  density = 4                  # omega_p dt = 1.26
+  ppc_x   = 2
+  ppc_y   = 1
+  ppc_z   = 1
+  uth_x   = 0.1
+  uth_y   = 0.1
+  uth_z   = 0.1
+}
+species ions {
+  charge  = 1
+  mass    = 3672
+  density = 4
+  ppc_x   = 1
+  ppc_y   = 1
+  ppc_z   = 1
+  mobile  = false
+}
+output {
+  dir         = out_perf
+  every       = 1000
+  slice_every = 0
+}

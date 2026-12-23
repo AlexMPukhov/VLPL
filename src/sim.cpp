@@ -1,4 +1,5 @@
 #include "sim.hpp"
+#include "safety.hpp"
 #include "prof.hpp"
 #include "env.hpp"
 #include "filter.hpp"
@@ -7,6 +8,8 @@
 #include "beam_field.hpp"
 #include "load.hpp"
 #include "atomic.hpp"
+#include "particle_data.hpp"
+#include "decay.hpp"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -18,6 +21,40 @@
 #endif
 
 static const double c_light = 299792458.0;
+
+// decision 135: `species = <name>` of a species block (particle_data.hpp): charge and mass of the named particle; none of the
+// keys that set them otherwise
+static void species_named(const Deck& d, const std::string& b, SpeciesConfig& s) {
+    const std::string nm = d.str(b, "species");
+    const NamedParticle* P = find_particle(nm);
+    if (!P) throw std::runtime_error(b + ".species: unknown particle " + nm + " (" + particle_names() + "; any other: charge and mass)");
+    for (const char* k : {"charge", "mass", "element", "charge_state", "ionization", "plasma_state"})
+        if (d.has(b, k)) throw std::runtime_error(b + "." + k + ": not with species = " + nm + " (it sets charge and mass)");
+    s.particle = P->name; s.q = P->charge; s.m = particle_mass_me(*P);   // the full name also for mu-, mu+, pi-, pi+
+    // decision 136: a muon with spin precesses with the muon's anomaly (experimental world average 2023, Muon g-2 Collaboration,
+    // PRL 131, 161802), not the electron's default of spin_from_deck
+    if (s.spin.on && !d.has(b, "spin_anomaly") && (s.particle == "muon-" || s.particle == "muon+")) s.spin.anomaly = 1.16592059e-3;
+}
+
+// decision 135: lifetime (proper, with its unit; a named particle: the PDG value unless lifetime is given, as in the VLPL family)
+// and decay = on | off (default on when the particle has a lifetime: accepted on 2026-12-06)
+void species_decay_from_deck(const Deck& d, const std::string& b, SpeciesConfig& s, double k0) {
+    const NamedParticle* P = s.particle.empty() ? nullptr : find_particle(s.particle);
+    const double tau = d.num(b, "lifetime", Kind::Time, P ? P->lifetime_s : 0.0);
+    if (!(tau >= 0)) throw std::runtime_error(b + ".lifetime: >= 0 (0: stable)");
+    s.lifetime = tau * c_light * k0;
+    s.decay = d.flag(b, "decay", tau > 0);
+    if (s.decay && !(tau > 0)) throw std::runtime_error(b + ".decay: needs a lifetime (a named unstable particle, or lifetime = ...)");
+    s.decay_products_key = d.str(b, "decay_products", "on");   // on | off | <species>, resolved by species_decay_products once all species are read
+    s.decay_products_set = d.has(b, "decay_products");
+    if (d.has(b, "product_lifetime")) {             // family key (GEM-PIC-RZ): lifetime of the muons created for a pion species
+        if (!(P && (P->name == std::string("pion+") || P->name == std::string("pion-"))))
+            throw std::runtime_error(b + ".product_lifetime: only for species = pion+- (the lifetime of the created <name>_mu)");
+        const double tp = d.num(b, "product_lifetime", Kind::Time, 0.0);
+        if (!(tp > 0)) throw std::runtime_error(b + ".product_lifetime: > 0");
+        s.product_lifetime = tp * c_light * k0;
+    }
+}
 
 // Charge and mass of a species block, and the keys of field ionization (ionization.hpp, docs/specs/field_ionization.md):
 // element (mass and NIST energies), charge_state (the charge without ionization, the initial state with it), ionization = adk.
@@ -180,8 +217,11 @@ Config Config::from_deck(const Deck& d) {
     c.pml.R0 = d.num("pml", "R0", Kind::None, 1e-6);
     c.pml.order = int(d.integer("pml", "order", 3));
     c.t_end = d.num("grid", "t_end", Kind::Time) * c_light * k0;
-    c.order = int(d.integer("numerics", "shape", 1));
-    c.filter_passes = int(d.integer("numerics", "filter_passes", 0));
+    c.order = int(d.integer("numerics", "shape", 2));   // decision 148 (1 before)
+    // decision 148: one pass in the boosted frame (the numerical Cherenkov instability of the streaming plasma, decision 104)
+    const bool boosted = d.has_block("boost") && d.flag("boost", "enabled", true) && d.str("numerics", "solver", "rip_cc") != "yee" &&
+                         d.str("numerics", "mover", "explicit") != "implicit";
+    c.filter_passes = int(d.integer("numerics", "filter_passes", boosted ? 1 : 0));
     {
         const std::string fk = d.str("numerics", "filter", "binomial");   // decision 91 (projection before)
         if (fk != "projection" && fk != "local" && fk != "binomial")
@@ -254,6 +294,16 @@ Config Config::from_deck(const Deck& d) {
         c.medium_bound_tol = d.num("numerics", "medium_bound_tol", Kind::None, 1e-8);
         c.medium_bound_maxit = int(d.integer("numerics", "medium_bound_maxit", 30));
         c.medium_restart = int(d.integer("numerics", "medium_restart", 30));
+        if (d.has("numerics", "medium_theta") && d.str("numerics", "medium_theta") == "auto") c.medium_theta = -1;   // decision 145
+        else {
+            c.medium_theta = d.num("numerics", "medium_theta", Kind::None, 0.5);
+            if (!(c.medium_theta >= 0.5 && c.medium_theta <= 1))
+                throw std::runtime_error("numerics.medium_theta: auto or 0.5 (Crank-Nicolson) .. 1 (docs/specs/stiff_medium.md)");
+        }
+        c.medium_theta_a0 = d.num("numerics", "medium_theta_a0", Kind::None, 10.0);
+        if (!(c.medium_theta_a0 > 0)) throw std::runtime_error("numerics.medium_theta_a0 > 0");
+        if (d.has("numerics", "medium_theta_a0") && c.medium_theta > 0)
+            throw std::runtime_error("numerics.medium_theta_a0: only with medium_theta = auto");
     }
     for (const std::string& b : d.block_names())     // O7: linear media (medium.hpp, decision 84)
         if ((b == "medium" || b.rfind("medium ", 0) == 0) && d.flag(b, "enabled", true)) c.media.push_back(medium_block(d, b, k0, c.rz));
@@ -483,6 +533,9 @@ Config Config::from_deck(const Deck& d) {
                 throw std::runtime_error(b + ": with grid.boundary_z = absorbing the laser must come in through a TFSF plane (tfsf_x)");
             return L;
         }
+        if (c.flat && L.enabled && !d.has(b, "polarization"))    // decision 148: s or p decides the absorption, no silent choice
+            throw std::runtime_error(b + ".polarization: give it in geometry = cartesian2d: y (in the simulation plane, p on a "
+                                         "tilted target) or z (out of the plane, s: no resonance absorption)");
         const std::string pol = d.str(b, "polarization", "z");
         if (pol != "y" && pol != "z") throw std::runtime_error(b + ".polarization: y or z");
         L.pol = pol[0];
@@ -545,6 +598,7 @@ Config Config::from_deck(const Deck& d) {
             for (const SpeciesConfig& o : c.species)
                 if (o.name == s.name) throw std::runtime_error(b + ": a species of this name exists already");
             species_bunch_from_deck(d, b, c, s, k0);
+            species_decay_from_deck(d, b, s, k0);
             c.species.push_back(s);
             continue;
         }
@@ -562,11 +616,16 @@ Config Config::from_deck(const Deck& d) {
         }
         if (d.has(b, "file")) {                      // a beam from an openPMD file (beam_import.hpp, src/structure.cpp)
             species_file_from_deck(d, b, c, s, k0);
+            species_decay_from_deck(d, b, s, k0);
             c.species.push_back(s);
             continue;
         }
-        s.pstate = d.str(b, "plasma_state", "");
-        species_charge(d, b, s);
+        if (d.has(b, "species")) species_named(d, b, s);   // decision 135
+        else {
+            s.pstate = d.str(b, "plasma_state", "");
+            species_charge(d, b, s);
+        }
+        species_decay_from_deck(d, b, s, k0);
         if (!s.pstate.empty()) {                     // density, charge state, temperature and drift from the file (plasma_state.hpp)
             for (const char* k : {"density", "density_function", "ux", "uy", "uz", "uth_x", "uth_y", "uth_z", "slab_thickness",
                                   "slab_ramp", "slab_rear_ramp", "slab_exact", "self_field", "t_start"})
@@ -579,7 +638,7 @@ Config Config::from_deck(const Deck& d) {
             const char* pa[3] = {"z", "x", "y"};
             const char* pp[3] = {"ppc_z", "ppc_r", "ppc_theta"};
             for (int a = 0; a < 3; ++a) {
-                s.ppc[a] = int(d.integer(b, pp[a], a == 2 ? 4 : 1));
+                s.ppc[a] = int(d.integer(b, pp[a], a == 2 ? std::max(4, 2 * (2 * c.modes - 1)) : 1));   // theta: decisions 79, 148
                 s.u0[a] = d.num(b, std::string("u") + pa[a], Kind::None, 0.0);
                 s.uth[a] = d.num(b, std::string("uth_") + pa[a], Kind::None, 0.0);
             }
@@ -630,6 +689,7 @@ Config Config::from_deck(const Deck& d) {
         }
         c.species.push_back(s);
     }
+    species_decay_products(c);                       // decision 136: decay products, creates <name>_mu / <name>_e (decay.hpp)
     // side injection (docs/specs/side_injection.md): a TFSF tube with faces y, z = const, the incident field a plane wave
     if (d.has_block("side") && d.flag("side", "enabled", true)) {
         SideConfig& S = c.side;
@@ -692,6 +752,11 @@ Config Config::from_deck(const Deck& d) {
     c.analytic = analytic_lasers_from_deck(d, c, k0);   // blocks analytic_laser [<name>] (analytic_laser.cpp)
     c.bunching = bunching_from_deck(d, c);           // blocks bunching [<name>] (bunching.cpp)
     plasma_state_from_deck(d, c, k0);                // block plasma_state, species.plasma_state (plasma_state.cpp)
+    // decision 152: o5 by default in a boosted iRZ run (the oblique dispersion of the box closure: the angles are gamma (1 + beta)
+    // times larger there); box where o5 is refused (medium, metal, hybrid, implicit mover)
+    if (!d.has("numerics", "closure") && c.rz && c.boost.on && c.solver == Solver::IRip && !c.mover_implicit && c.media.empty() &&
+        !c.hybrid.on)
+        c.o5 = true;
     d.check_unused();
     apply_boost(c);                                  // the lab deck -> the boosted run (no-op without boost)
     c.check_structure();
@@ -732,7 +797,8 @@ void Config::check_mover() const {
     for (const LaserConfig& L : all_lasers())
         if (L.enabled && L.tfsf_x >= 0) bad("no TFSF laser yet");
     if (window.enabled) bad("no moving window yet");
-    if (filter_passes > 0) bad("no current filter yet (the gather would need its adjoint)");
+    // decision 137: the binomial filter with its transpose on the work field; local and projection have no adjoint here
+    if (filter_passes > 0 && (filter_local || !filter_binomial)) bad("numerics.filter = binomial (the only filter with its adjoint)");
     if (x_abs_cells > 0) bad("no absorbing x layers yet");
     if (deposit == Deposit::Tiled || deposit == Deposit::Box) bad("numerics.deposit = auto or global");
     if (!(mover_tol > 0) || mover_maxit < 1 || mover_anderson < 0) bad("mover_tol > 0, mover_maxit >= 1, mover_anderson >= 0");
@@ -783,6 +849,10 @@ void Config::check() const {
     if (filter_flat != 0 && (filter_flat < 2 || filter_flat > 9 || filter_comp || filter_passes == 0 || filter_local || !filter_binomial))
         throw std::runtime_error("numerics.filter_flat = L (2 .. 9): with filter = binomial, filter_passes >= 1 and without "
                                  "filter_compensate (L = 2 is the compensator)");
+    // decision 137: the implicit mover feels T^t E and the medium force uses it too; the explicit pusher feels E itself
+    if (hybrid.on && filter_passes > 0 && !mover_implicit)
+        throw std::runtime_error("hybrid: not with numerics.filter_passes > 0 and the explicit pusher (the particles feel E, "
+                                 "the medium force too; without it the total energy grows, decision 137)");
     if (mover_implicit) check_mover();
     if (!media.empty() || hybrid.on) check_media();
     if (hybrid.on && (window.enabled || boost.on || checkpoint.every > 0 || checkpoint.stop_hours > 0))
@@ -987,7 +1057,7 @@ void Config::check_rz() const {
 void Config::summary(FILE* f, int ranks) const {
     if (rz) {
         std::fprintf(f, "%s  (RZ, %d azimuthal modes, %s solver, c dt = dz)\n", solver == Solver::IRip ? "VLPL-iRZ" : "VLPL-RZ", modes,
-                     solver == Solver::IRip ? "iRIP" : "RIP-CC");
+                     solver == Solver::IRip ? (o5 ? "iRIP o5" : "iRIP") : "RIP-CC");
         const RadialGrid g = radial_grid();
         std::fprintf(f, "  grid nz x nr = %d x %d, dz = %.4g, dr = %.4g (1/k0), wall at r = %.4g, steps = %ld, ranks = %d\n",
                      N[0], N[1], h[0], h[1], g.R(), long(std::ceil(t_end / dt() - 0.5)), ranks);
@@ -1026,7 +1096,7 @@ void Config::summary(FILE* f, int ranks) const {
         return;
     }
     if (solver == Solver::Yee) std::fprintf(f, "VLPL  (Yee solver, cfl %.4g)\n", cfl);
-    else if (solver == Solver::IRip) std::fprintf(f, "VLPL-iRIP  (iRIP solver, box closure, c dt = dx)\n");
+    else if (solver == Solver::IRip) std::fprintf(f, "VLPL-iRIP  (iRIP solver, %s closure, c dt = dx)\n", o5 ? "o5" : "box");
     else std::fprintf(f, "VLPL-RIP  (RIP-CC solver, c dt = dx)\n");
     if (flat) std::fprintf(f, "  geometry cartesian2d: one z cell, totals per slab dz = %.4g (1/k0)\n", h[2]);
     std::fprintf(f, "  grid %d x %d x %d, h = %.4g %.4g %.4g (1/k0), dt = %.4g, steps = %ld, ranks = %d\n",
@@ -1270,10 +1340,13 @@ void PushDeposit::apply_overlap(Simulation& s) {
 
 // The overlapped push (PushDeposit::apply_overlap) for: the GPU build with several ranks, the global (atomic)
 // deposit, and nothing else that writes the currents between the push and the field step (filter, ionization, side
-// tube, media, boosted-frame antenna). 2: the plain RIP-CC step, whose first exchange (the currents) moves into the push.
+// tube, media, boosted-frame antenna, the corrections of the mean or absorbed current). 2: the plain RIP-CC step, whose first exchange (the currents) moves into the push.
 int Simulation::push_overlap() const {
     if (!RIP_GPU || comm.size < 2 || cfg.rz || cfg.mover_implicit || cfg.beam_split || tiled_deposit || box_deposit) return 0;
     if (cfg.filter_passes > 0 || ionization || medium || cfg.boost.on || (fields && fields->side) || qed_active(cfg)) return 0;
+    // the corrections of the current in push_deposit_tail (decision 146): no current in the y, z layers, no mean current
+    if (cfg.absorber_mode == ABSORBER_REMOVE && (cfg.pml.on[1] || cfg.pml.on[2])) return 0;
+    if (periodic_beam(cfg) || cfg.slice_neutral) return 0;
     const char* e = vlpl_getenv("VLPL_OVERLAP");
     if (e && std::atoi(e) == 0) return 0;
     return dom.solver == Solver::RipCC && fields && !fields->pml ? 2 : 1;
@@ -1425,10 +1498,10 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
     if (c.order == 3) { dom.keep_below = 2; dom.keep_above = 1; }
     int want[3] = {c.mpi[0], c.mpi[1], c.mpi[2]};
     if (c.solver == Solver::IRip) {
-        // the DFT in y, z needs whole planes: ranks along x only (docs/specs/implicit_rip.md)
-        if (want[1] > 1 || want[2] > 1)
-            throw std::runtime_error("numerics.solver = irip: ranks along x only (grid.mpi_y = mpi_z = 1)");
-        want[1] = want[2] = 1;
+        // the transforms in y, z: ranks along x, and along y and z with the transposes of decision 144 (docs/specs/implicit_rip.md).
+        // grid.mpi_y, mpi_z = 0 (not given): that axis is not split
+        if (want[1] == 0) want[1] = 1;
+        if (want[2] == 0) want[2] = 1;
     }
     comm.decompose(dom, want);
     fields = new Fields(dom);
@@ -1452,7 +1525,7 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
             split_f[k] = std::make_unique<Fields>(dom); split_f[k]->o5 = c.o5; split_f[k]->xabs = fields->xabs;
         }
     }
-    if (c.free_space) free_space = std::make_unique<FreeSpace>(dom);   // decision 127
+    if (c.free_space) free_space = std::make_unique<FreeSpace>(dom, &comm);   // decision 127
     if (c.pml.on[1] || c.pml.on[2]) {
         // iRIP: b >= 1e-4 (sigma dt <= ln 1e4) keeps the eigenbasis of its pml axes well conditioned
         pml_ = std::make_unique<Pml>(dom, c.pml, dom.dt(), c.solver == Solver::IRip ? 1e-4 : 0.0);
@@ -1464,6 +1537,15 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
         hybrid = std::make_unique<Hybrid>();
         hybrid->lambda0 = c.lambda0;
         hybrid->seed = c.seed;
+        if (c.mover_implicit && c.filter_passes > 0) {   // decision 137: the force from T^t E (option 2), the medium filtered (2b)
+            hybrid->fpass = c.filter_passes;
+            medium->set_filter(dom, c.filter_passes);
+        }
+        if (c.hybrid.motional) {                       // decision 138
+            if (medium->filt > 0) throw std::runtime_error("hybrid.motional: not yet with numerics.filter_passes > 0 (decision 138)");
+            medium->set_motional(dom);
+            medium->mform = c.hybrid.motional_form;
+        }
         HybridSampler sample;
         if (!c.hybrid.pstate.empty())                  // the dense part of the plasma state file (plasma_state.cpp)
             sample = [this](const double* p, HybridPoint& o) { return plasma_state_hybrid_point(*this, p, o); };
@@ -1472,9 +1554,13 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
             for (size_t i = 0; i < c.species.size(); ++i) {
                 if (c.species[i].pstate == "electrons") hybrid->pic_e = int(i);
                 if (c.species[i].pstate == c.hybrid.pstate) { hybrid->pic_i = int(i); hybrid->zmax = c.species[i].ion.zmax; }
+                for (size_t k = 0; k < c.hybrid.kinds.size(); ++k)   // decision 140: the ion species of every kind
+                    if (c.species[i].pstate == c.hybrid.kinds[k].pstate) { hybrid->kinds[k].pic_i = int(i); hybrid->kinds[k].zmax = c.species[i].ion.zmax; }
             }
-            if (c.hybrid.return_density > 0 && (hybrid->pic_e < 0 || hybrid->pic_i < 0))
-                throw std::runtime_error("hybrid.return_density: needs the plasma_state electrons and ion species");
+            bool all = hybrid->pic_e >= 0 && hybrid->pic_i >= 0;
+            for (const HybridKind& K : hybrid->kinds) all = all && K.pic_i >= 0;
+            if (c.hybrid.return_density > 0 && !all)
+                throw std::runtime_error("hybrid.return_density: needs the plasma_state electrons and the ion species of every kind");
         }
         medium_wp2_max = std::max(medium_wp2_max, comm.allreduce_max(hybrid->wp2max));
         double nm = double(hybrid->mk.size());
@@ -1501,6 +1587,16 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
                         "every %d steps; c_s %.3e c, c_s dt_h / dx %.3g\n", nm, h.ne, std::sqrt(h.ne) * dom.dt(), h.Z, h.M, h.Te * 510998.95,
                         h.Ti * 510998.95, h.nu, h.gamma, h.every, cs, cs * h.every * dom.dt() / dom.h[0]);
         }
+        if (c.hybrid.kinds.size() > 1 && comm.rank == 0)   // decision 140
+            for (size_t k = 0; k < c.hybrid.kinds.size(); ++k)
+                std::printf("  hybrid kind %zu (%s): %s M %g m_e%s%s\n", k, c.hybrid.kinds[k].name.c_str(), c.hybrid.kinds[k].element.c_str(),
+                            c.hybrid.kinds[k].M, c.hybrid.kinds[k].pstate.empty() ? "" : ", plasma_state ", c.hybrid.kinds[k].pstate.c_str());
+        if (c.hybrid.ionization && comm.rank == 0)
+            std::printf("  hybrid ionization: %s (Z <= %d), thermal impact by the markers' electrons (RBEB, Maxwell-Juttner)%s%s\n",
+                        c.hybrid.element.c_str(), hybrid->zmax, c.hybrid.collisions ? " and by the PIC electrons" : "",
+                        c.hybrid.switch_atoms > 0 ? "; markers also where n_i >= switch_atoms" : "");
+        else if (c.hybrid.switch_atoms > 0 && comm.rank == 0)
+            std::printf("  hybrid: markers also where n_i >= switch_atoms = %g n_c (no ionization: their Z stays)\n", c.hybrid.switch_atoms);
     }
     if (c.side.on) {                                   // the incident plane wave: no periodic image during the run
         double diag = 0;
@@ -1517,16 +1613,17 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
         fields->diel = diel3.get();
         // moving window: the 32-cell front absorbing layer of decision 100 (the grid-scale branch outruns c in a dielectric)
         if (cfg.window.enabled && !dom.periodic[0] && cfg.x_abs_cells == 0) { fields->dfront = 32; fields->dfront_kappa = 1.5 * std::log(1e3) / 32; }
+        diel3->max_chi = comm.allreduce_max(diel3->max_chi);   // the local slab's maximum, made the box's
         if (comm.rank == 0) std::printf("%s", diel3->describe().c_str());
     }
-    // the projection filter needs y, z periodic (no pml, no side tube) and ranks along x only (decision 69); otherwise the
+    // the projection filter needs y, z periodic (no pml, no side tube; decision 69), on any rank grid (decision 144); otherwise the
     // local filter, whose change of J radiates at the grid scale (decision 71)
     if (c.filter_passes > 0 && !c.filter_local && !c.filter_binomial &&
-        (comm.dims[1] != 1 || comm.dims[2] != 1 || !dom.periodic[1] || !dom.periodic[2] || pml_ || side_ || dom.N[0] < 3 * comm.dims[0])) {
+        (!dom.periodic[1] || !dom.periodic[2] || pml_ || side_ || dom.N[0] < 3 * comm.dims[0])) {
         cfg.filter_local = true;
         if (comm.rank == 0)
-            std::fprintf(stderr, "warning: numerics.filter = projection needs y, z periodic (no pml, no side tube) and ranks along "
-                                 "x only (grid.mpi_y = mpi_z = 1): the local filter is used, whose change of J radiates at the grid "
+            std::fprintf(stderr, "warning: numerics.filter = projection needs y, z periodic (no pml, no side tube) and nx >= 3 "
+                                 "per rank: the local filter is used, whose change of J radiates at the grid "
                                  "scale (decision 71); set numerics.filter = local to silence this\n");
     }
     if (c.filter_passes > 0) filt_.resize(dom);
@@ -1539,6 +1636,7 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
         if ((antenna = make_boost_antenna(*this))) pipeline.add(make_boost_antenna_operator());   // its current after the deposit
         pipeline.add(std::make_unique<FieldStep>());
     }
+    if (hybrid && c.hybrid.collisions) pipeline.add(make_ids_operator());   // ids of particles loaded later (Simulation::init)
     if (hybrid) pipeline.add(make_hybrid_operator());   // decision 132: the medium force and heat, the marker steps
     if (medium && medium->bc.ion) pipeline.add(make_medium_ionize_operator());   // O7 bound: electron-ion pairs (before the migration)
     if ((metal3 || metal_mask_) && cfg.metal.absorb) pipeline.add(make_metal_absorb_operator());   // metal.particles = absorb (metal3d.hpp)
@@ -1799,7 +1897,14 @@ void Simulation::compute_rho() {
     if (medium) {                                  // O7: the polarization charge -div P of the media
         comm.exchange(dom, {&medium->P[0], &medium->P[1], &medium->P[2]});
         if (medium->bound) comm.exchange(dom, {&medium->bP});
-        medium_add_rho_cart(*medium, dom, fields->rho);
+        if (medium->filt > 0) {                    // the filtered medium (decision 137, 2b): the field sees T u, so the charge T (-div P)
+            medium->rf.fill(0);
+            medium_add_rho_cart(*medium, dom, medium->rf);
+            filter_rho_cart(medium->rf, filt_, dom, comm, medium->filt);
+            const FV R = fields->rho.view(), A = medium->rf.view();
+            for_owned(dom, [=] HD(int i, int j, int k) { R(i, j, k) += A(i, j, k); });
+        } else
+            medium_add_rho_cart(*medium, dom, fields->rho);
     }
     boost_antenna_add_rho(*this, fields->rho);    // the charge of the boosted antenna sheet (boost_antenna.cpp)
 }
@@ -1909,10 +2014,13 @@ void Simulation::init(const std::string& restart) {
         species[i].name = cfg.species[i].name; species[i].q = cfg.species[i].q; species[i].m = cfg.species[i].m;
     }
     collisions_register(*this);                    // id on the colliding species, before the load (collisions.hpp)
+    if (hybrid && cfg.hybrid.collisions)           // the order of the particles of a cell in hybrid_collide: by id, not by storage
+        for (Species& sp : species) sp.require("id", Attr::I64, 0);
     analytic_register(*this);                      // t_birth, spot on the electrons of ionization (analytic_laser.hpp)
     for (size_t i = 0; i < species.size(); ++i) {
         if (cfg.species[i].ion.on || cfg.species[i].ion.states) ionization_register(species[i], cfg.species[i].ion);   // before the load: rho with Z
         qed_register(*this, i);                    // spin s0 s1 s2, id, chi; photon attributes (qed.hpp)
+        decay_register(*this, i);                  // id of a decaying species (decay.hpp, decision 135)
         if (cfg.species[i].t_start > 0) delayed = true;
         else if (restart.empty()) load_species(i);
     }
@@ -1922,6 +2030,7 @@ void Simulation::init(const std::string& restart) {
     for (const SpeciesConfig& sc : cfg.species) ionizable = ionizable || sc.ion.on;
     if (!cfg.analytic.empty()) pipeline.add(make_analytic_operator());   // stage Inject: time, active pulses (analytic_laser.hpp)
     if (ionizable) pipeline.add(make_ionization_operator());   // stage Ionize (ionization.hpp)
+    if (decay_active(cfg)) pipeline.add(make_decay_operator());   // stage Ionize, before the push (decay.hpp, decision 135)
     for (const BunchingConfig& b : cfg.bunching) pipeline.add(make_bunching_operator(b));   // stage Diagnostics (bunching.hpp)
     if (qed_active(cfg)) qed_setup(*this);         // stages Qed and MoveDeposit, the split push (qed.hpp, decision 93)
     collisions_add_operators(*this);               // stage Migrate, after the migration (collisions.hpp, decision 94)
@@ -2067,9 +2176,12 @@ void Simulation::diagnostics(FILE* f, bool header) {
             return R(int(q % nx), int((q / nx) % ny), int(q / (long(nx) * ny)));
         }));
     }
+    energy_all = v[0] + v[1];
     if (medium) medium_diagnostics(*this, f != nullptr, v[0] + v[1]);   // dir/medium.txt (medium_sim.cpp; collective)
     if (hybrid) hybrid_diagnostics(*this, f != nullptr, v[0] + v[1]);   // dir/hybrid.txt (collective)
+    energy_record(*this);                            // safety.cpp
     if (ionization) ionization_diagnostics(*this, f != nullptr, v[0] + v[1]);   // dir/ionization.txt (collective)
+    if (decay) decay_diagnostics(*this, f != nullptr);   // dir/decay.txt (collective)
     if (qed) qed_diagnostics(*this, f != nullptr);   // dir/qed.txt (collective)
     if (collisions) collisions_diagnostics(*this, f != nullptr);   // dir/collisions.txt (collective)
     std::vector<double> wm, gm;

@@ -1,12 +1,12 @@
 // Beams from openPMD particle files (species key `file`, docs/specs/structure3d.md, decision 102; port of GEM-PIC-RZ
 // src/beam_import.cpp). Reads /data/<iteration>/<particlesPath>/<species>/: position + positionOffset, momentum,
 // weighting (datasets or constant records, times unitSI; momentum macroWeighted / weightingPower), charge and mass
-// (electrons or positrons only). HDF5 builds only.
+// of any particle (decision 135; a file without them: electrons, or the particle named by `species`). HDF5 builds only.
 //
 // Placement in the run (the file's z is the propagation axis, the code's x):
 //   X = x_center + (z - <z>_Q)     (the charge centroid of the file at x_center: the time of the file does not matter)
 //   Y = y_center + x + y_offset,  Z = z_center + y + z_offset   (y_center, z_center: the axis, default the box centre)
-//   (u_x, u_y, u_z) = (u_z, u_x, u_y) of the file, u = p / (m_e c)
+//   (u_x, u_y, u_z) = (u_z, u_x, u_y) of the file, u = p / (m c) with the mass m of the particle
 // Optional: `charge` rescales the weights to a total charge, `macroparticles` resamples systematically (probability ~
 // charge, equal weights) with an optional Gaussian jitter `resample_smoothing` x the rms of every coordinate.
 #pragma once
@@ -15,10 +15,12 @@
 
 // A bunch without a file (block `bunch <name>`, docs/specs/deck_standard.md): Gaussian in all three coordinates, at
 // its waist at t = 0, uncorrelated: transverse momenta of rms eps_n / sigma, gamma = gamma0 (1 + de N(0, 1)), equal
-// weights. Electrons or positrons.
+// weights. Any named particle (particle_data.hpp, decision 135).
 struct BunchShape {
     bool on = false;
-    double sign = -1;                    // -1 electrons, +1 positrons
+    double sign = -1;                    // charge of the particle (units of e; -1 electrons)
+    double mass = 1;                     // its mass (units of m_e)
+    std::string particle = "electron";   // its name (particle_data.hpp)
     double charge = 0;                   // total charge [C] (> 0)
     double gamma = 0, de = 0;            // mean Lorentz factor, relative rms energy spread
     double sigma[3] = {0, 0, 0};         // rms sizes along the run's x (propagation), y, z (code units)
@@ -37,11 +39,13 @@ struct BeamFileConfig {
     double charge = 0;                   // > 0: rescale to this total charge [C]
     long macroparticles = 0;             // > 0: resample to this number
     double smoothing = 0;                // resample_smoothing
+    std::string particle;                // species = <name> (decision 135): the file must hold that particle ("" any)
 };
 
 struct BeamParticles {                   // in code units, the axes of the run; w in the code's weight (n_c / k0^3)
     std::vector<double> x, y, z, ux, uy, uz, w;
-    double sign = -1;                    // charge of the species read (-1 electrons, +1 positrons)
+    double sign = -1;                    // charge of the species read (units of e; -1 electrons)
+    double mass = 1;                     // its mass (units of m_e)
     std::string format, species;
     long iteration = -1;
     size_t size() const { return x.size(); }
@@ -62,7 +66,7 @@ public:
     long left() const;
     BeamParticles next(long count);      // the next min(count, left()) particles
     double gamma_mean() const;           // weighted mean Lorentz factor of the beam
-    double sign = -1;
+    double sign = -1, mass = 1;          // charge (e) and mass (m_e) of the particles
     std::string format, species;
     long iteration = -1;
 private:
@@ -93,7 +97,7 @@ class MomentSums {
 public:
     MomentSums(const double centre[3], double gamma0) : g0_(gamma0) { for (int a = 0; a < 3; ++a) c_[a] = centre[a]; }
     void add(const BeamParticles& b);
-    struct FileMoments result(double lambda0) const;
+    struct FileMoments result(double lambda0, double charge = 1, double mass = 1) const;   // charge (e), mass (m_e)
     double mean_ux() const { return W_ > 0 ? ux_ / W_ : 0.0; }
 private:
     double c_[3], g0_;

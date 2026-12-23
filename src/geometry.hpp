@@ -171,8 +171,8 @@ HD inline void esirkepov_segments(const FieldViews& f, const double r0[3], const
     }
 }
 
-template <class St, int O>
-HD inline void rho_one(const FV& R, const double r[3], const double ih[3], double qw) {
+template <class St, int O, class Add = AddTo<true>>
+HD inline void rho_one(const FV& R, const double r[3], const double ih[3], double qw, const Add& add = Add{}) {
     using S = Shape<O>;
     constexpr double sh0 = St::rho.o[0], sh1 = St::rho.o[1], sh2 = St::rho.o[2];
     int i0, j0, k0;
@@ -182,7 +182,7 @@ HD inline void rho_one(const FV& R, const double r[3], const double ih[3], doubl
     S::eval(r[2] * ih[2] - sh2, k0, wz);
     for (int c = 0; c < S::W; ++c)
         for (int b = 0; b < S::W; ++b)
-            for (int a = 0; a < S::W; ++a) atomic_add(&R(i0 + a, j0 + b, k0 + c), qw * wx[a] * wy[b] * wz[c]);
+            for (int a = 0; a < S::W; ++a) add(&R(i0 + a, j0 + b, k0 + c), qw * wx[a] * wy[b] * wz[c]);
 }
 
 }  // namespace cart3d
@@ -215,9 +215,9 @@ struct Cart3D {
         cart3d::esirkepov_segments<St, O>(f, r0, r1, ih, coef, off, add);
     }
     // charge density q w / dV of one particle
-    template <class St, int O>
-    HD static void deposit_rho(const FV& rho, const double r[3], const double ih[3], double qw) {
-        cart3d::rho_one<St, O>(rho, r, ih, qw);
+    template <class St, int O, class Add = cart3d::AddTo<true>>
+    HD static void deposit_rho(const FV& rho, const double r[3], const double ih[3], double qw, const Add& add = Add{}) {
+        cart3d::rho_one<St, O>(rho, r, ih, qw, add);
     }
 };
 
@@ -343,8 +343,8 @@ HD inline void esirkepov_segments(const FieldViews& f, const double r0[3], const
     }
 }
 
-template <class St, int O>
-HD inline void rho_one(const FV& R, const double r[3], const double ih[3], double qw) {
+template <class St, int O, class Add = cart3d::AddTo<true>>
+HD inline void rho_one(const FV& R, const double r[3], const double ih[3], double qw, const Add& add = Add{}) {
     using S = Shape<O>;
     constexpr double sh0 = St::rho.o[0], sh1 = St::rho.o[1];
     int i0, j0;
@@ -352,7 +352,7 @@ HD inline void rho_one(const FV& R, const double r[3], const double ih[3], doubl
     S::eval(r[0] * ih[0] - sh0, i0, wx);
     S::eval(r[1] * ih[1] - sh1, j0, wy);
     for (int b = 0; b < S::W; ++b)
-        for (int a = 0; a < S::W; ++a) atomic_add(&R(i0 + a, j0 + b, 0), qw * wx[a] * wy[b]);
+        for (int a = 0; a < S::W; ++a) add(&R(i0 + a, j0 + b, 0), qw * wx[a] * wy[b]);
 }
 }  // namespace cart2d
 
@@ -376,9 +376,9 @@ struct Cart2D {
                                    const double coef[3], const int off[3], const Add& add) {
         cart2d::esirkepov_segments<St, O>(f, r0, r1, ih, coef, off, add);
     }
-    template <class St, int O>
-    HD static void deposit_rho(const FV& rho, const double r[3], const double ih[3], double qw) {
-        cart2d::rho_one<St, O>(rho, r, ih, qw);
+    template <class St, int O, class Add = cart3d::AddTo<true>>
+    HD static void deposit_rho(const FV& rho, const double r[3], const double ih[3], double qw, const Add& add = Add{}) {
+        cart2d::rho_one<St, O>(rho, r, ih, qw, add);
     }
 };
 

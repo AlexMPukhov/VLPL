@@ -112,3 +112,118 @@ const QedTables& qed_tables() {
     static const QedTables Q = build();
     return Q;
 }
+
+// ---------------------------------------------------------------- one-loop corrections (decision 134)
+namespace {
+// 16-point Gauss-Legendre nodes and weights on [-1, 1] (Newton on P_16)
+struct GL16 {
+    double x[16], w[16];
+    GL16() {
+        const int n = 16;
+        for (int i = 0; i < n; ++i) {
+            double t = std::cos(M_PI * (i + 0.75) / (n + 0.5)), dp = 1;
+            for (int it = 0; it < 100; ++it) {
+                double p0 = 1, p1 = t;
+                for (int k = 2; k <= n; ++k) { const double p2 = ((2 * k - 1) * t * p1 - (k - 1) * p0) / k; p0 = p1; p1 = p2; }
+                dp = n * (t * p1 - p0) / (t * t - 1);
+                const double d = p1 / dp;
+                t -= d;
+                if (std::abs(d) < 1e-16) break;
+            }
+            x[i] = t; w[i] = 2 / ((1 - t * t) * dp * dp);
+        }
+    }
+};
+const GL16& gl16() { static const GL16 g; return g; }
+// int_a^b f in np panels of 16-point Gauss-Legendre
+template <class F> double gauss(F f, double a, double b, int np) {
+    const GL16& g = gl16();
+    const double h = (b - a) / np;
+    double s = 0;
+    for (int p = 0; p < np; ++p) {
+        const double c = a + (p + 0.5) * h;
+        for (int i = 0; i < 16; ++i) s += g.w[i] * f(c + 0.5 * h * g.x[i]);
+    }
+    return 0.5 * h * s;
+}
+constexpr double LA_LO = 1e-4, LA_HI = 1e6, LG_LO = 1e-4, LG_HI = 1e8;
+constexpr int NA = 601, NG = 801;
+}  // namespace
+
+void qed_scorer(double z, double& gi, double& dgi, double& ai, double& dai) {
+    if (z > 20) {                              // Gi ~ (1/pi) sum_k (3k)! / (k! 3^k) z^(-3k-1) (next term < 2e-12); Ai < 1e-26
+        static const double c[5] = {1, 2, 40, 2240, 246400};
+        const double iz = 1 / z, iz3 = iz * iz * iz;
+        double s = 0, d = 0, p = iz;
+        for (int k = 0; k < 5; ++k, p *= iz3) { s += c[k] * p; d -= (3 * k + 1) * c[k] * p * iz; }
+        gi = s / M_PI; dgi = d / M_PI;
+        const double zeta = 2.0 / 3.0 * z * std::sqrt(z), e = std::exp(-zeta) / (2 * std::sqrt(M_PI));
+        ai = e / std::sqrt(std::sqrt(z)) * (1 - 5 / (72 * zeta)); dai = -e * std::sqrt(std::sqrt(z)) * (1 + 7 / (72 * zeta));
+        return;
+    }
+    // t = s w, w = e^(i pi/6): exp(i (z t + t^3/3)) = exp(-s^3/3 - z s/2) exp(i sqrt3 z s / 2); I = w J0, I' = i w^2 J1
+    const double S = z > 0 ? std::min(std::cbrt(120.0), 80.0 / z) : std::cbrt(120.0), om = 0.5 * std::sqrt(3.0) * z;
+    const int np = 6 + int(om * S / 4);
+    double j0r = 0, j0i = 0, j1r = 0, j1i = 0;
+    const GL16& g = gl16();
+    const double h = S / np;
+    for (int p = 0; p < np; ++p) {
+        const double c = (p + 0.5) * h;
+        for (int i = 0; i < 16; ++i) {
+            const double s = c + 0.5 * h * g.x[i], e = g.w[i] * std::exp(-s * s * s / 3 - 0.5 * z * s);
+            const double cs = std::cos(om * s), sn = std::sin(om * s);
+            j0r += e * cs; j0i += e * sn; j1r += e * s * cs; j1i += e * s * sn;
+        }
+    }
+    j0r *= 0.5 * h; j0i *= 0.5 * h; j1r *= 0.5 * h; j1i *= 0.5 * h;
+    const double c6 = 0.5 * std::sqrt(3.0), s6 = 0.5;           // w = e^(i pi/6); i w^2 = e^(i 5 pi/6) = (-c6, s6)
+    ai = (c6 * j0r - s6 * j0i) / M_PI; gi = (c6 * j0i + s6 * j0r) / M_PI;
+    dai = (-c6 * j1r - s6 * j1i) / M_PI; dgi = (-c6 * j1i + s6 * j1r) / M_PI;
+}
+
+// a / (alpha / 2 pi) = (2 pi / chi) int_0^1 l Gi(z) / sqrt(z) dl in v = ln(l / (1 - l)): dl = l (1 - l) dv, z = (e^v / chi)^(2/3)
+double qed_amm_exact(double chi) {
+    const double lc = std::log(chi);
+    const double I = gauss([&](double v) {
+        const double l = 1 / (1 + std::exp(-v)), m = 1 / (1 + std::exp(v)), z = std::exp((2.0 / 3.0) * (v - lc));
+        double gi, dgi, ai, dai;
+        qed_scorer(z, gi, dgi, ai, dai);
+        return l * l * m * gi / std::sqrt(z);
+    }, lc - 45, lc + 30, 24);
+    return 2 * M_PI / chi * I;
+}
+
+// 4 int_0^(1/2) F(z) / z dx (symmetric in x <-> 1 - x) in w = ln x, z = (chi x (1 - x))^(-2/3); F = Gi' or Ai'
+static double biref_int(double chi, bool imag) {
+    const double xlo = 1e-6 / std::max(1.0, chi);
+    return 4 * gauss([&](double w) {
+        const double x = std::exp(w), z = std::pow(chi * x * (1 - x), -2.0 / 3.0);
+        double gi, dgi, ai, dai;
+        qed_scorer(z, gi, dgi, ai, dai);
+        return x * (imag ? dai : dgi) / z;
+    }, std::log(xlo), std::log(0.5), 24);
+}
+double qed_biref_G_exact(double chi) { return biref_int(chi, false); }
+double qed_biref_ImG_exact(double chi) { return biref_int(chi, true); }
+
+static QedLoopTables build_loop() {
+    QedLoopTables L;
+    L.na = NA; L.la0 = std::log(LA_LO); L.dla = (std::log(LA_HI) - L.la0) / (NA - 1);
+    L.ng = NG; L.lg0 = std::log(LG_LO); L.dlg = (std::log(LG_HI) - L.lg0) / (NG - 1);
+    L.fa.resize(size_t(NA)); L.fg.resize(size_t(NG));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+    for (int k = 0; k < NA + NG; ++k) {
+        if (k < NA) L.fa[size_t(k)] = std::log(qed_amm_exact(std::exp(L.la0 + k * L.dla)));
+        else {
+            const double chi = std::exp(L.lg0 + (k - NA) * L.dlg);
+            L.fg[size_t(k - NA)] = qed_biref_G_exact(chi) * std::pow(1 + chi * chi, 2.0 / 3.0) / (chi * chi);
+        }
+    }
+    return L;
+}
+const QedLoopTables& qed_loop_tables() {
+    static const QedLoopTables L = build_loop();
+    return L;
+}

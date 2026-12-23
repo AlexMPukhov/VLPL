@@ -85,6 +85,43 @@ void divergence_axis(const Domain& d, const GaussSet G, const FV J, const FV w, 
     });
 }
 
+// The face of J_a at local index c (i, j, k) lies between two Gauss nodes (the faces step_axis changes)
+HD inline bool gface(const GaussSet& G, int a, int i, int j, int k) {
+    int m[3] = {i, j, k}, p[3] = {i, j, k};
+    m[a] += a == 0 ? -1 : 0; p[a] += a == 0 ? 0 : 1;
+    return gnode(G, m[0], m[1], m[2]) && gnode(G, p[0], p[1], p[2]);
+}
+
+// w = d_a (M J_a) on the owned nodes and one guard layer, 0 at the nodes that are no Gauss nodes; M: only the faces
+// between two Gauss nodes are read (the transpose of step_axis, filter_binomial_adjoint)
+void divergence_axis_masked(const Domain& d, const GaussSet G, const FV J, const FV w, int a) {
+    const int gz = d.flat ? 0 : 1, e0 = d.n[0] + 2, e1 = d.n[1] + 2, e2 = d.n[2] + 2 * gz;
+    const double ih = 1 / d.h[a];
+    const int dx = a == 0, dy = a == 1, dz = a == 2;
+    const int p0 = a == 0 ? 1 : 0;
+    par_for(long(e0) * e1 * e2, [=] HD(long q) {
+        const int i = int(q % e0) - 1, j = int((q / e0) % e1) - 1, k = int(q / (long(e0) * e1)) - gz;
+        if (!gnode(G, i, j, k)) { w(i, j, k) = 0.0; return; }
+        const int ip = i + p0 * dx, im = i - (1 - p0) * dx, jm = j - dy, km = k - dz;
+        const double jp = gface(G, a, ip, j, k) ? J(ip, j, k) : 0.0;
+        const double jn = gface(G, a, im, jm, km) ? J(im, jm, km) : 0.0;
+        w(i, j, k) = (jp - jn) * ih;
+    });
+}
+
+// J_a += (h_a / 4) cf (w_+ - w_-) on every owned face (w = 0 off the Gauss nodes): the transpose of step_axis
+void step_axis_all(const Domain& d, const FV J, const FV w, int a, double cf) {
+    const int n0 = d.n[0], n1 = d.n[1];
+    const double q4 = 0.25 * cf * d.h[a];
+    const int s0 = a == 0 ? -1 : 0, s1 = a == 0 ? 0 : 1;
+    par_for(d.owned(), [=] HD(long q) {
+        const int i = int(q % n0), j = int((q / n0) % n1), k = int(q / (long(n0) * n1));
+        int m[3] = {i, j, k}, p[3] = {i, j, k};
+        m[a] += s0; p[a] += s1;
+        J(i, j, k) += q4 * (w(p[0], p[1], p[2]) - w(m[0], m[1], m[2]));
+    });
+}
+
 // out = T_a X on the owned values of a component X != J_a: the binomial (1, 2, 1) / 4 along a over the Gauss range
 // of a (Neumann at its ends; a value outside the range is copied). X lies at the a-position of the charge nodes, so
 // T_a commutes with its difference along its own axis: D_b T_a J_b = T_a D_b J_b on every Gauss node.
@@ -175,21 +212,18 @@ struct FilterProjWork : xlines::LineWork {
 
 void filter_currents_proj(Fields& f, Field& w, std::shared_ptr<FilterProjWork>& W, const Domain& d, Comm& comm, int passes) {
     if (!W) {
-        if (comm.dims[1] != 1 || comm.dims[2] != 1 || !d.periodic[1] || !d.periodic[2] || f.pml || f.side || d.n[0] < 3)
-            throw std::runtime_error("numerics.filter = projection: y and z periodic (no pml, no side tube), ranks along x only, "
+        if (!d.periodic[1] || !d.periodic[2] || f.pml || f.side || d.n[0] < 3)
+            throw std::runtime_error("numerics.filter = projection: y and z periodic (no pml, no side tube), "
                                      "nx >= 3 per rank (numerics.filter = local otherwise)");
         W = std::make_shared<FilterProjWork>();
-        W->resize(d);
+        W->setup(d, comm);                             // collective; ranks along y, z: the transposes of decision 144
         W->r.resize(d); W->psi.resize(d);
     }
     const GaussSet G = gauss_set(d);
     Field* J[3] = {&f.jx, &f.jy, &f.jz};
-    const int nx = d.n[0], ny = d.n[1], nz = d.n[2];
-    const double hx2 = d.h[0] * d.h[0], norm = 1.0 / (double(ny) * nz);
-    double* sp = W->w.data();
-    double* t = W->t.data();
-    const double* ty = W->twy.data();
-    const double* tz = W->twz.data();
+    const int nx = d.n[0], ny = d.n[1], Ny = d.N[1], Nz = d.N[2];
+    const double hx2 = d.h[0] * d.h[0], norm = 1.0 / (double(Ny) * Nz);
+    const xlines::YSplit& S = W->ys;
     for (int p = 0; p < passes; ++p) {
         comm.exchange(d, {&f.jx, &f.jy, &f.jz});
         divergence(d, G, f.jx.view(), f.jy.view(), f.jz.view(), w.view());
@@ -201,16 +235,21 @@ void filter_currents_proj(Fields& f, Field& w, std::shared_ptr<FilterProjWork>& 
             copy_owned(d, W->psi.view(), W->r.view());
         }
         const FV R = W->r.view(), Wv = w.view(), Psi = W->psi.view();
-        for_owned(d, [=] HD(int i, int j, int k) {
-            const long q = 2 * ((long(k) * ny + j) * nx + i);
-            sp[q] = hx2 * (R(i, j, k) - Wv(i, j, k)); sp[q + 1] = 0;
-        });
-        xlines::transform_y(sp, t, nx, ny, nz, nullptr, ty, -1);
-        xlines::transform_z(sp, t, nx, ny, nz, nullptr, tz, -1);
-        xlines::solve_lines(*W, d, comm, ProjCoef{ny, nz, d.h[0], d.h[1], d.h[2], d.periodic[0]});
-        xlines::transform_z(sp, t, nx, ny, nz, nullptr, tz, +1);
-        xlines::transform_y(sp, t, nx, ny, nz, nullptr, ty, +1);
-        for_owned(d, [=] HD(int i, int j, int k) { Psi(i, j, k) = sp[2 * ((long(k) * ny + j) * nx + i)] * norm; });
+        {
+            double* sp = W->w.data();
+            for_owned(d, [=] HD(int i, int j, int k) {
+                const long q = 2 * ((long(k) * ny + j) * nx + i);
+                sp[q] = hx2 * (R(i, j, k) - Wv(i, j, k)); sp[q + 1] = 0;
+            });
+        }
+        xlines::to_modes(*W, d, comm, nullptr, nullptr);
+        xlines::solve_lines(*W, d, comm, xlines::ModeMap<ProjCoef>{ProjCoef{Ny, Nz, d.h[0], d.h[1], d.h[2], d.periodic[0]}, S.nqy,
+                                                                   S.qy0, S.qz0, Ny}, S.nm());
+        xlines::from_modes(*W, d, comm, nullptr, nullptr);
+        {
+            const double* sp = W->w.data();
+            for_owned(d, [=] HD(int i, int j, int k) { Psi(i, j, k) = sp[2 * ((long(k) * ny + j) * nx + i)] * norm; });
+        }
         comm.exchange(d, {&W->psi});
         for (int a = 0; a < (d.flat ? 2 : 3); ++a) grad_axis(d, G, J[a]->view(), Psi, a);
     }
@@ -232,11 +271,17 @@ void filter_currents_cart(Fields& f, Field& w, const Domain& d, Comm& comm, int 
 // One step along a with coefficient cf: J_a <- J_a + cf (S_a - 1) J_a, J_b <- J_b + cf (T_a - 1) J_b. cf = 1 is a binomial
 // pass; after N passes cf = -N is the compensator (Lee and Vay): the response T^N ((N + 1) - N T), flat to O(k^4), zero
 // at Nyquist. Any polynomial in S_a keeps d_a P(S_a) = P(T_a) d_a, so the Gauss law stays exact (bench/nci/mechanism).
-static void binomial_step(Fields& f, Field& w, const Domain& d, Comm& comm, const GaussSet& G, int a, double cf) {
-    Field* J[3] = {&f.jx, &f.jy, &f.jz};
-    comm.exchange(d, {&f.jx, &f.jy, &f.jz});
-    divergence_axis(d, G, J[a]->view(), w.view(), a);
-    step_axis(d, G, J[a]->view(), w.view(), a, cf);       // S_a J_a: d_a S_a J_a = T_a d_a J_a
+// transpose: S_a^t on J_a (the mask on the read faces, step_axis_all), T_a on the others (symmetric)
+static void binomial_step(Field* const J[3], Field& w, const Domain& d, Comm& comm, const GaussSet& G, int a, double cf,
+                          bool transpose = false) {
+    comm.exchange(d, {J[0], J[1], J[2]});
+    if (transpose) {
+        divergence_axis_masked(d, G, J[a]->view(), w.view(), a);
+        step_axis_all(d, J[a]->view(), w.view(), a, cf);
+    } else {
+        divergence_axis(d, G, J[a]->view(), w.view(), a);
+        step_axis(d, G, J[a]->view(), w.view(), a, cf);   // S_a J_a: d_a S_a J_a = T_a d_a J_a
+    }
     for (int b = 0; b < 3; ++b) {
         if (b == a) continue;
         binomial_face(d, G, J[b]->view(), w.view(), a, cf);  // T_a J_b (guards of J_b valid: exchanged above)
@@ -294,16 +339,32 @@ double flat_filter_response(const Domain& d, int passes, double S) {
     return t;
 }
 
-void filter_currents_binomial(Fields& f, Field& w, const Domain& d, Comm& comm, int passes) {
+// the passes, the compensator and the flat factor (all polynomials in the steps; steps of different axes commute, so the
+// transpose is the same sequence of transposed steps)
+static void binomial_all(Field* const J[3], Field& w, const Domain& d, Comm& comm, int passes, bool transpose) {
     const GaussSet G = gauss_set(d);
-    Field* J[3] = {&f.jx, &f.jy, &f.jz};
     const int na = d.filt_xonly ? 1 : d.flat ? 2 : 3;    // flat: d/dz = 0, a z pass would change nothing
     for (int p = 0; p < passes; ++p)
-        for (int a = 0; a < na; ++a) binomial_step(f, w, d, comm, G, a, 1.0);
-    if (d.filt_comp && passes > 0) binomial_step(f, w, d, comm, G, 0, -double(passes));
+        for (int a = 0; a < na; ++a) binomial_step(J, w, d, comm, G, a, 1.0, transpose);
+    if (d.filt_comp && passes > 0) binomial_step(J, w, d, comm, G, 0, -double(passes), transpose);
     if (d.filt_nflat > 0 && passes > 0)                  // numerics.filter_flat (decision 109)
-        flat_filter_steps(d, J, 3, [&](double cf) { binomial_step(f, w, d, comm, G, 0, cf); });
-    for (Field* x : J) zero_guards(d, *x);
+        flat_filter_steps(d, J, 3, [&](double cf) { binomial_step(J, w, d, comm, G, 0, cf, transpose); });
+}
+
+void filter_currents_binomial(Field* const J[3], Field& w, const Domain& d, Comm& comm, int passes) {
+    binomial_all(J, w, d, comm, passes, false);
+    for (int c = 0; c < 3; ++c) zero_guards(d, *J[c]);
+}
+
+void filter_currents_binomial(Fields& f, Field& w, const Domain& d, Comm& comm, int passes) {
+    Field* const J[3] = {&f.jx, &f.jy, &f.jz};
+    filter_currents_binomial(J, w, d, comm, passes);
+}
+
+void filter_binomial_adjoint(Field* const E[3], Field& w, const Domain& d, Comm& comm, int passes) {
+    if (passes <= 0) return;
+    binomial_all(E, w, d, comm, passes, true);
+    comm.exchange(d, {E[0], E[1], E[2]});
 }
 
 void filter_rho_cart(Field& rho, Field& w, const Domain& d, Comm& comm, int passes) {

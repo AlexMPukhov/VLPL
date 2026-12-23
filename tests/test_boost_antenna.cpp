@@ -75,14 +75,15 @@ void antenna_vacuum(Comm& comm) {
         else base << " geometry = cartesian2d\n nx = 400\n ny = 140\n dx = " << dx << " um\n dy = 0.25 um\n boundary_x = open\n";
         const double T_fs = 1528 * dx * 1e-6 / c * 1e15, tau_fs = 4 * lam * 1e-6 / c * 1e15;
         base << " t_end = " << T_fs << " fs\n}\n";
-        base << "numerics {\n solver = " << (rz ? "irip" : "rip_cc") << "\n}\n";
+        // RZ: the lab run with the closure of the boosted run (o5 by default there, decision 152)
+        base << "numerics {\n solver = " << (rz ? "irip\n closure = o5" : "rip_cc") << "\n}\n";
         const std::string laser = std::string("laser {\n a0 = 0.01\n polarization = ") + (rz ? "x" : "y") + "\n duration = " +
                                   num(tau_fs) + " fs\n delay = " + num(2 * tau_fs) + " fs\n waist = 3 um\n focus = 70 um\n" +
                                   (rz ? "" : " y_center = 17.5 um\n");
         base << "window {\n start = " << 4.01 * tau_fs << " fs\n}\n";
         const std::string dir = rz ? "test_out_antenna_rz" : "test_out_antenna_2d";
         base << "output {\n dir = " << dir << "\n every = 100000\n}\n";
-        Config cl = deck_config(base.str() + laser + "}\n", "antenna_test_tmp.deck");
+        Config cl = deck_config(base.str() + laser + "}\n", tmp_deck("antenna_test_tmp.deck"));
         Simulation lab(cl, comm);
         lab.init();
         while (!lab.finished()) lab.step();
@@ -105,7 +106,7 @@ void antenna_vacuum(Comm& comm) {
         for (int ant = 0; ant < 2; ++ant) {
             const std::string bdeck = base.str() + laser + (ant ? " injection = antenna\n" : "") + "}\nboost {\n gamma = 2\n}\n" +
                                       "lab_diagnostics {\n t_first = " + num(T_fs) + " fs\n}\n";
-            Config cb = deck_config(bdeck, "antenna_test_tmp.deck");
+            Config cb = deck_config(bdeck, tmp_deck("antenna_test_tmp.deck"));
             if (comm.rank == 0) make_dirs(dir);
             comm.barrier();
             Simulation bs(cb, comm);
@@ -170,7 +171,7 @@ void antenna_gauss(Comm& comm) {
               << "\n density = 0.02\n " << (k == 3 ? "zmin" : "xmin") << " = 4 um\n" << (k == 3 ? " ppc_z = 2\n ppc_r = 2\n"
                                                                                                    : " ppc_x = 2\n ppc_y = 2\n") << "}\n";
         o << "output {\n dir = test_out_antenna_gauss\n every = 100000\n}\n";
-        Config c = deck_config(o.str(), "antenna_test_tmp.deck");
+        Config c = deck_config(o.str(), tmp_deck("antenna_test_tmp.deck"));
         Simulation s(c, comm);
         s.init();
         double g = 0, wmax = 0, n0 = 0;
@@ -190,6 +191,38 @@ void antenna_gauss(Comm& comm) {
     }
 }
 
+
+// A3. The antenna current is not filtered, also when field ionization splits the push from the deposit (decision 149): the laser of a
+//     boosted run (gamma 2) with an ionizable species has the energy of the run without the filter, and the Gauss law holds. The gas
+//     (1e-9 n_c) and the field are too weak to matter. 2D iRIP and RZ iRIP. Before: energy -5 % per pass, Gauss 4e-3.
+void antenna_filter_split(Comm& comm) {
+    for (int rz = 0; rz < 2; ++rz) {
+        double W[2] = {0, 0}, g = 0;
+        for (int fp = 0; fp < 2; ++fp) {
+            std::ostringstream o;
+            o << "grid {\n lambda0 = 0.8 um\n";
+            if (rz) o << " geometry = rz\n modes = 2\n nz = 256\n nr = 24\n dz = 0.04 um\n dr = 0.3 um\n boundary_z = open\n";
+            else o << " geometry = cartesian2d\n nx = 256\n ny = 24\n dx = 0.04 um\n dy = 0.5 um\n boundary_x = open\n";
+            o << " t_end = 40 fs\n}\nnumerics {\n solver = irip\n shape = 2\n filter_passes = " << 2 * fp << "\n}\n"
+              << "laser {\n a0 = 0.001\n polarization = " << (rz ? "x" : "y") << "\n duration = 5 fs\n delay = 10 fs\n waist = 2 um\n injection = antenna\n}\n"
+              << "window {\n start = 30 fs\n}\nboost {\n gamma = 2\n}\n"
+              << "species gas {\n element = N\n ionization = adk\n ionization_electrons = e\n density = 1e-9\n " << (rz ? "zmin" : "xmin") << " = 2 um\n}\n"
+              << "species e {\n charge = -1\n mass = 1\n density = 0\n}\noutput {\n dir = test_out_antenna_gauss\n every = 100000\n}\n";
+            Config c = deck_config(o.str(), tmp_deck("antenna_test_tmp.deck"));
+            Simulation s(c, comm);
+            s.init();
+            while (!s.finished()) {
+                s.step();
+                double w = c.rz ? s.rz->energy() : s.fields->energy();
+                comm.allreduce_sum(&w, 1);
+                W[fp] = std::max(W[fp], w);
+                if (s.istep % 5 == 0) g = std::max(g, gauss_now(s));
+            }
+        }
+        check(std::string("boost antenna, ionization and 2 filter passes: the laser is not filtered, Gauss law, ") + (rz ? "RZ iRIP" : "2D iRIP"),
+              W[0] > 0 && std::abs(W[1] / W[0] - 1) < 1e-6 && g < 1e-12, fmt("W_filter / W - 1 = %.1e, max|dGauss| %.1e", W[1] / W[0] - 1, g));
+    }
+}
 
 // Near field of the lab-fixed antenna (bench/antenna_nearfield/README.md). A long Gaussian pulse in vacuum (2D), emitted by the
 // antenna of a boosted run and by the entrance plane x = 0 of the lab run on the same lab grid; lab snapshots at count lab times
@@ -237,7 +270,7 @@ NFResult nf_run(Comm& comm, const NFParams& P) {
     base << "laser {\n a0 = 0.01\n polarization = y\n duration = " << P.tau << " fs\n delay = " << delay << " fs\n waist = " << P.w
          << " um\n focus = " << P.focus << " um\n y_center = " << (jc + 0.5) * P.dy << " um\n";
     const std::string tail = "window {\n start = " + num(wstart) + " fs\n}\noutput {\n dir = " + P.dir + "\n every = 1000000\n}\n";
-    Config cl = deck_config(base.str() + "}\n" + tail, "nf_scan_tmp.deck");      // lab run: E_y at the snapshot times
+    Config cl = deck_config(base.str() + "}\n" + tail, tmp_deck("nf_scan_tmp.deck"));      // lab run: E_y at the snapshot times
     Simulation lab(cl, comm);
     lab.init();
     const Domain& d = lab.dom;
@@ -259,7 +292,7 @@ NFResult nf_run(Comm& comm, const NFParams& P) {
     Config cb = deck_config(base.str() + " injection = antenna\n}\n" + tail + "boost {\n gamma = " + num(P.gamma) +
                                 "\n}\nlab_diagnostics {\n t_first = " + num(fs_of(T[0])) + " fs\n t_every = " +
                                 num(P.count > 1 ? fs_of(T[1] - T[0]) : 1.0) + " fs\n count = " + std::to_string(P.count) + "\n}\n",
-                            "nf_scan_tmp.deck");
+                            tmp_deck("nf_scan_tmp.deck"));
     if (comm.rank == 0) make_dirs(P.dir);
     comm.barrier();
     Simulation bs(cb, comm);
@@ -364,6 +397,7 @@ void antenna_nearfield(Comm& comm) {
 void test_boost_antenna(Comm& comm) {
     if (getenv("VLPL_NF_SCAN")) { antenna_nearfield_scan(comm); return; }
     antenna_gauss(comm);
+    antenna_filter_split(comm);
     antenna_vacuum(comm);
     antenna_nearfield(comm);
 }

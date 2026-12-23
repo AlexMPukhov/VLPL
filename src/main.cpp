@@ -4,8 +4,10 @@
 #include <cstring>
 #include <stdexcept>
 #include "sim.hpp"
+#include "safety.hpp"
 #include "prof.hpp"
 #include "fsutil.hpp"
+#include "decay.hpp"
 
 int main(int argc, char** argv) {
     Comm comm;
@@ -29,10 +31,12 @@ int main(int argc, char** argv) {
         if (comm.rank == 0) c.summary(stdout, comm.size);
         if (comm.rank == 0) medium_summary(stdout, c);
         if (comm.rank == 0) ionization_summary(stdout, c);
+        if (comm.rank == 0) decay_summary(stdout, c);
         if (comm.rank == 0) analytic_summary(stdout, c, c.dt());
         if (comm.rank == 0) qed_summary(stdout, c);
         if (comm.rank == 0) collisions_summary(stdout, c);
         if (comm.rank == 0) boost_summary(stdout, c);
+        if (comm.rank == 0) safety_warnings(stdout, stderr, c);
         // latest: the newest checkpoint in output.dir/checkpoints (an error if there is none); auto: the
         // same, or a fresh start without one (for a chain of batch jobs)
         if (restart == "latest" || restart == "auto") {
@@ -101,6 +105,7 @@ int main(int argc, char** argv) {
             if (!stopped) sim.pipeline.finish(sim);      // e.g. the lab-frame snapshots of a boosted run
             absorber_report(sim, stdout);                // collective: the particles removed in the absorbing layers
             reach_report(sim, stdout);                   // collective: the particles removed by numerics.reach_perp
+            if (comm.rank == 0) energy_report(sim, stdout, stderr);
             if (comm.rank == 0) {
                 std::fclose(f);
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count();
@@ -113,6 +118,8 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error (rank %d): %s\n", comm.rank, e.what());
         rc = 2;
+        std::fflush(stderr);
+        comm.error_exit();                           // an error on some ranks only: abort all instead of hanging
     }
     comm.finalize();
     return rc;

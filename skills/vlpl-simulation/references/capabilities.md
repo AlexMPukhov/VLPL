@@ -153,7 +153,7 @@ continuation is exact on the CPU; another number: round-off. The text logs conti
 ## MPI and GPU
 
 The same deck. MPI: `mpirun -np P vlpl deck`; decomposition automatic or `grid.mpi_x`, `grid.mpi_y`,
-`grid.mpi_z`; implicit solver and RZ: along the transport axis only. GPU: a CUDA build, one GPU per rank.
+`grid.mpi_z`; implicit solver: along y and z only when `grid.mpi_y`, `grid.mpi_z` are given; RZ: along z. GPU: a CUDA build, one GPU per rank.
 Results agree with the single-rank CPU run to round-off. Details: skill `vlpl-setup`.
 
 ## Not in the code

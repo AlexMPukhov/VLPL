@@ -3,6 +3,90 @@
 Updated: 2026-11-14 (Phase 3: binary collisions and impact ionization, decision 94; RZ metal depending on phi, block metal, and the axis cut numerics.rz_axis_cut, decision 103; structure runs in Cart3D: embedded metal, quadrupoles, openPMD beams, wake diagnostics, decision 102; Phase 1 exit benchmark: emittance of the Fig. 4 beam, `bench/emittance/`, decision 98; exact discrete steady-state self-field init for RIP-CC, the default, decision 99; LASY laser files in RZ, 2D and the boosted frame, decision 97; Breit-Wheeler pairs, decision 96; beam self-field clamped per mode, decision 95; Phase 4 started: spin-resolved QED, decision 93; current filter binomial by default and exact window entry, decision 91; field ionization in the boosted frame, decision 90; boosted-frame antenna, decision 89; boosted frame, decision 87; code renamed VLPL, formerly RIP-PIC, decision 88; Phase 3 started: field ionization, decision 86; O7 linear media and model = bound, decisions 84, 85; RZ embedded metal, decision 83). Phase 1 (production core) of `docs/ROADMAP.md`; Phase 0 done except multi-GPU.
 
 ## Works (tested)
+- Boosted runs with the laser antenna, a current filter and ionization or QED: the laser was filtered (too weak by 2 - 5 % in
+  energy per pass), corrected (branch safe-defaults, 2026-12-22, decision 149).
+- Safe defaults, warnings and the energy balance (branch safe-defaults, 2026-12-22, decision 148; docs/specs/safety.md):
+  shape 2, filter pass with boost, ppc_theta by modes, spitzer with plasma_state; polarization (2D) and the marker ions must be
+  given; start-up warnings; energy balance at the end (warning above 5 %). Test test_safety.
+- iRIP with ranks along x, y and z (branch irip-xyz, 2026-12-22, decision 147; docs/specs/implicit_rip.md "MPI along y and z"):
+  `grid.mpi_y`, `grid.mpi_z`, pencil transposes among the ranks of an x slab; the projection filter and numerics.free_space on
+  every rank grid. tests/mpi_grid.sh: 16 options on 8 rank grids up to 2 x 2 x 2 against one rank. GPU (one card): unit tests on 4, 8
+  ranks and seven options pass. On one node (epyc)
+  x + y + z is as fast as x + y (cube 128 ranks: 8x4x4 1.24 s/step, 16x8 1.29 s; long box 3 % slower): use it when x and y run out of cells.
+- Ranks along y in iRIP: four errors corrected (branch xy-fixes, 2026-12-22, decision 146): y periodic with CPML in z (blew up),
+  a linear medium in a moving window (Gauss law 1.6e-3, now 9e-15; also on one rank with periodic y, z), hybrid collisions
+  depending on the number of ranks (now 1e-12), GPU ranks with `grid.absorber_particles = remove`, a periodic beam or slice_neutral. `tests/mpi_grid.sh`: rank grids against one rank, one case per option.
+- iRIP with ranks along x and y (branch irip-xy, 2026-12-20, decision 144; spec `docs/specs/implicit_rip.md` "MPI along
+  y"): `grid.mpi_y` splits the transverse modes by an all-to-all within each column of y-ranks; the x solve per mode is
+  the partition method of decision 39. Cart3D and 2D, every iRIP option (CPML y, o5, side tube, implicit mover, Drude
+  medium, projection filter, solid targets; not numerics.free_space, which says so); `grid.mpi_z > 1` refused; `grid.mpi_y` not given = x only, as before
+  (bit-identical). test_irip_ysplit (4, 8 ranks): energies 2e-15; tests/mpi.sh (2x2, 4x2, 2x4 vs 1 rank): energies 0 - 5e-11
+  (hot dense foils up to 7e-10, as RIP-CC with ranks along y),
+  Gauss <= 3e-13. Timing on epyc (`bench/irip_xy/`, 512x256x256, 13 steps): 8x8 1.51 s/step vs 64x1 2.87 s (1.9x), 16x8
+  on 128 hardware threads 1.28 s vs 128x1 7.7 s; up to 32 ranks x only is as fast. Long box 2048x128x128: 32x4 vs 128x1
+  1.86x. The all-to-all costs 5-12 % of the field step.
+- Stiff Drude medium in iRIP (branch stiff-medium, 2026-12-21, decision 145;
+  docs/specs/stiff_medium.md): Crank-Nicolson keeps magnetic diffusion exact (5e-8 of the k_d root at omega_p dt 99) but leaves
+  a period-2 dt ringing (10 % of J after 1000 steps at 1e5 n_c). `numerics.medium_theta` (number in [0.5, 1] or `auto` per cell
+  with medium_theta_a0; default 0.5 bit-identical): ringing 3e-10, rate 1.8e-5 .. 1.8e-4 along y, second order in h along x
+  (-4.8e-3 / -1.2e-3 at 32 / 64 cells per wavelength), W + K + dissipated to 4e-14 (2D, 3D, RZ). A step 10 -> 1e5 n_c absorbs
+  9.6e-2 of a laser with a0 = 1, 2.0e-3 with a0 = 10 (ringing gone with both): default a0 = 10 (Alexander, accepted on 2026-12-21, "set 10").
+  With ranks along y (branch theta-xy, 2026-12-22): theta = auto and 1 with n(y) across the cuts, tests test_irip_ysplit and mpi.sh:
+  energies, K and the dissipated energy equal to x-only or 1 rank to round-off (implicit mover 2.7e-11).
+- Fast-electron transport in the hybrid markers (branch fi-transport, 2026-12-20, decision 143; docs/specs/fi_transport.md): Ohmic
+  heat of the return current, collisional slowing and the resistive magnetic field of an electron beam against independent
+  references (tests FT1 - FT5); `collision_frequency = lee_more` (degenerate electrons); validity columns in hybrid.txt.
+- Several ion species as kinds of hybrid markers (branch hybrid-multispecies, 2026-12-19, decision 140): blocks
+  `hybrid_ions <name>` next to `hybrid`, from a deck or from a plasma state file with several ion species; one fluid (the kinds
+  co-move), per-kind ionization tables and PIC species for the return, T_e / T_i equilibrated per cell, Spitzer with Z_eff.
+  Tests H10a-c, P10: a D-T slab = one kind of the mean mass to 6.4e-14 (2.2e-14, 1.8e-14 on 2, 4 ranks), D and T co-move
+  to 0; equilibration energy 1.7e-15; Spitzer mixture 2e-16 (vs NRL with Z_eff -1.3e-3); a file with Al and C: w, Z of each
+  kind 1.8e-15, electrons 9e-15, return to their species 8e-13 (round-off of sums of equal weights).
+- Impact ionization and three-body recombination of the hybrid markers (branch hybrid-ionization, 2026-12-17/18, decision 139;
+  both off by default); neutral dense matter as markers (`switch_atoms`, `return_atoms`). Tests H8a-e, H9a-c, P8.
+- Motional term of the hybrid medium (2026-12-13/15, decision 138; on by default since 2026-12-22, decision 150): the field pays the
+  work of the medium force; the markers carry the Drude current. Tests H7a-d, P7c, P7d.
+- Temporary decks of the tests (branch hybrid-doppler, 2026-12-14): every test writes its deck as `tmp_deck("x.deck")`, one
+  file per rank (tests/common.hpp). With one shared file test_hybrid on 4 ranks read a deck another rank was rewriting
+  ("missing key grid.lambda0"); now test_hybrid passes on 1, 2 and 4 ranks (22, 38, 74 ok).
+- Plasma state files of the tests (2026-12-15): test_plasma_state aborted on 2 and 4 ranks before P1 (every rank wrote the
+  same HDF5 file, "unable to lock file"); now rank 0 writes it and the others wait. Serial / 2 / 4 ranks: 48 / 64 / 128 ok.
+- The test groups on 2 and 4 ranks (branch mpi-tests, 2026-12-16): `mpirun -np N vlpl_tests` runs every group. Before, 48 of
+  69 groups passed on 2 ranks and 35 on 4. Two causes. (1) Checks on rank-local numbers (particle counts, energies, maxima
+  of one rank): now summed or maximised over the ranks (`sum_ranks`, `max_ranks`, `min_ranks` in tests/common.hpp).
+  Checks that compare one rank's box with a serial reference stay on one rank (`if (comm.size > 1) return;`), or keep the
+  ranks along one axis (`c.mpi`). (2) The decomposition: MPI_Dims_create put ranks on thin axes (2D decks with ny = 8 on
+  4 ranks), which left a rank fewer cells than the guard width, and the run aborted. Now `Comm::decompose` then picks the
+  factorisation with the smallest guard volume that fits (README "Ranks per axis"). A box too small for the ranks throws
+  `DecomposeError`, which the harness reports as "skip rest of the group". Groups of one-rank unit tests (vacuum_shift,
+  continuity, registry, geometry, tiles, tiled_deposit, reach, collisions, ...) print "skip" on several ranks. Result:
+  serial 857 ok, 0 FAIL, regression exit 0; 2 ranks 0 FAIL in all 69 groups; 4 ranks 0 FAIL (window 84, cart2d 24,
+  solid 68 ok after their fixes). On 4 ranks medium, medium2, bound, ionization, analytic, pairs and species stop early
+  ("skip rest of the group": their boxes have too few cells for 4 ranks). Slow on ranks (2 ranks x 4 threads):
+  tfsf + tfsf_modes 19295 s (74 ok), boost + boost_antenna 6023 s (89 ok); on 4 ranks 10567 s (148 ok) and 3637 s
+  (175 ok), 0 FAIL. tests/mpi.sh (NP = 8): exit 0, 207
+  comparisons, 27729 s. CUDA sm_90 compile: exit 0.
+- Warnings and hangs on several ranks (branch mpi-tests, 2026-12-17, asked by Alexander: "check the code and issue warnings
+  when such things happen"). (1) The decomposition warns (rank 0, each text once) when it replaces the balanced split of
+  MPI_Dims_create, naming both splits, and when a split axis has fewer than twice the guard width per rank (the guard
+  exchange outweighs the work); the texts are kept in Comm::notes on every rank (test_decompose: 4 ranks on 64 x 4 x 4
+  give 4 x 1 x 1 instead of 2 x 2 x 1 and the warning; 16 x 4 x 4 along x on 4 ranks warns thin; 1 and 2 ranks: none).
+  (2) An audit of src/ for checks on rank-local numbers: errors that only the rank holding the region can find
+  (dielectric eps < 1 from a function, Cart3D and RZ, also when the moving window brings it in) left the other ranks
+  waiting in a collective for ever. (The hybrid "marker with charge state 0" check named here at first cannot fire: the
+  switch needs n_e = Z n_i >= switch_density > 0; since decision 139 such markers are allowed with switch_atoms.) main now calls Comm::error_exit: if all ranks
+  failed alike it ends normally, otherwise MPI_Abort after 30 s (tests/mpi_error.sh). Two warnings decided on rank 0's
+  slab only are now reduced over the ranks: "phi_derivative = spectral with a mask that depends on phi" (RZ metal) and
+  the "max chi" of the 3D dielectric summary. Left as they are (cosmetic): the density_function > 1 warning may print
+  once per rank; the metal node count of the RZ metal summary is rank 0's ("in the first columns"); the pipeline's time
+  per operator is rank 0's. Results (the CPU cluster, objH builds 2026-12-17 on 926b695 + these changes; jobs 21755, 21761, 21764):
+  mpi_error: 1 rank exit 2 at once, 2 ranks exit 2 after 31 s (rank 1 refuses, "the other ranks did not stop with this
+  error; all ranks are aborted"); test_decompose ok on 1, 2, 4 ranks; on 2 / 4 ranks test_dielectric3d 2 / 4,
+  test_rz_dielectric 32 / 64, test_cart2d 20 / 24, test_window 42 / 84, test_hybrid 42 / 82 ok, 0 FAIL (the new warnings
+  appear in cart2d, window, hybrid on deliberately small test grids); regression exit 0; serial suite 858 ok, 0 FAIL
+  (7466 s). The old binary was not rerun to show the hang; tests/mpi.sh (8 h) was not rerun after these changes.
+- Current filter with the implicit mover (2026-12-11/12, decision 137): `numerics.filter_passes` with `filter = binomial` works with
+  `mover = implicit`, also with hybrid markers; W + K stays exact. RZ still refuses the filter. Tests M10 - M12.
 - Laser from the cut (branch plasma-state-laser, 2026-12-04, decision 131; docs/specs/plasma_state.md "Laser from the cut"):
   `laser { envelope = plasma_state }` takes the history I(t) after the cut, a0, waist and focus from the plasma state file
   (group `laserHistory`); RZ, 2D, Cart3D, MPI (CUDA build compiles, not run on a GPU). Tests P5 (envelope 3.5e-5, field 3.2e-5 of a0 against the
@@ -309,7 +393,7 @@ Updated: 2026-11-14 (Phase 3: binary collisions and impact ionization, decision 
   entrance plane (Cart3D, 2D, RZ, the RZ TFSF plane), plasma at rest streaming in 3 cells behind the right edge (neutral loading,
   Gauss law exact), beams mapped ballistically with the self-field at the relative gamma; lab-frame field snapshots, particles
   and beam moments by back-transformation. tests/test_boost.cpp: vacuum laser boosted vs lab run 1.3 % (2D RIP-CC), 2.5 % (RZ
-  iRIP); a0 = 1 wake at 0.005 n_c, gamma 2, lambda/32: peak Ez 1.9 % (2D), 0.5 % (RZ), laser 2.8 %, 1.1 %; Gauss law 2e-15 with
+  iRIP); a0 = 1 wake at 0.005 n_c, gamma 2, lambda/32: on-axis Ez 3.2 % (2D), 5.5 % (RZ, box closure) too high (decision 151), laser 0.6 %, 1.8 %; RZ iRIP runs with a boost use closure = o5 by default, within 1 % (decision 152); Gauss law 2e-15 with
   plasma streaming through (2D, 3D, RZ); a ballistic gamma = 20 beam in the lab frame (charge 0.8 %, energy exact). Resolution
   rule: the plasma streams into the laser, so the boosted run needs ~(1 + beta) times finer cells (lambda/16: the wake 15-21 %
   too strong). No NCI with RIP-CC or iRIP at gamma 10 and 30 (bench/nci/README.md): no Galilean scheme. MPI (tests/mpi.sh), RTX
@@ -411,7 +495,7 @@ decision 21), the moving window (decision 22, `examples/lwfa_window.deck`), dens
 strongly nonlinear bubble is set up in `bench/lwfa_bubble/` (a0 = 4, 0.005 n_c, matched waist,
 mobile ions in both codes, 1 ps; eleventh GPU check done). openPMD output with checkpoint/restart is done
 (decision 34; GPU check 14 handed over). The laser from a LASY file is done (decision 35), and Yee as the reference solver (decision 37).
-iRIP (decisions 38-41): Cart3D, ranks along x, periodic or open x with laser and window, y and z
+iRIP (decisions 38-41): Cart3D, ranks along x (and y, decision 144), periodic or open x with laser and window, y and z
 periodic or with CPML. RZ with azimuthal modes (Phase 2): spec `docs/specs/rz_modes.md` with the
 charge-conserving deposition per mode (decision 42), verified in numpy with both closures. Step 1 done:
 fields and the RIP-CC / iRIP steps per mode (decision 43; guided modes against Bessel roots, iRIP energy
@@ -621,9 +705,34 @@ sort, `src/tiles.*`) equal to round-off, bit-identical with `numerics.sort_every
   Checks on the CPU cluster (2026-11-11): test suite all passed (P4 within 2.4 sigma, P4b <S+.B'> 0.6450 / 0.6447, <S-.B'> -0.6409 / -0.6410
   vs +-0.6427 in a magnetic / crossed field), regression 7/7; runs without pairs bit-identical to main (8 decks + qed.txt,
   qed_spectrum.txt); mpi.sh 4 segments exit 0 (QED pairs 1 vs 8 ranks 6.9e-17, <S+.e2> -0.3913 both); CUDA compile sm_90, sm_120.
-- Open: vacuum birefringence; Bethe-Heitler and trident; pair spin
-  correlations. Physics choices (mixed pair spins, selection on, energy exact with the momentum to the field, threshold
+- Open: Bethe-Heitler and trident; pair spin correlations (vacuum birefringence: decision 134). Physics choices (mixed pair spins, selection on, energy exact with the momentum to the field, threshold
   2 m c^2 only, x from the full spectrum) accepted by Alexander, 2026-11-11.
+
+## Phase 4, one-loop corrections: a(chi_e) and vacuum birefringence (2026-12-06, decision 134, branch qed-amm-birefringence; defaults off, accepted on 2026-12-06)
+- qed.anomalous_moment = field_dependent: T-BMT with a0 a(chi_e) / (alpha / 2 pi) (a(1) = 0.48719 a0, -> 0.5191 chi^(-2/3));
+  qed.birefringence = true: the photon Stokes vector turns about xi3 by alpha G(chi_gamma) dt / (2 hw omega) (G -> -chi^2/(15 pi),
+  zero at 11.4592), with or without pairs. Tables from the Scorer function, built only when asked. Tests Q12 - Q17
+  (tests/test_qed.cpp), tests/mpi.sh "QED one-loop". Numbers: README "Tests" and docs/specs/qed.md.
+- Doing both accepted by Alexander on 2026-12-06 ("Yes, both"); the defaults (off) accepted on 2026-12-06 ("Yes, off by default"); the conventions are proposals.
+
+## Particle species of any charge and mass; muons, pions and their decay (2026-12-06, decision 135, branch species-mass-lifetime)
+- species / bunch / file: `species = muon- | muon+ | pion- | pion+ | electron | positron | proton | antiproton` (PDG charge,
+  mass, lifetime), general particles by charge, mass, lifetime; bunches and beam files of any particle. Decay: removal with
+  probability 1 - exp(-dt / (gamma tau)) per step, independent of threads / ranks / order; no daughters. dir/decay.txt.
+  docs/specs/species.md, tests S1 - S5 (tests/test_species.cpp), tests/mpi.sh "unstable particles".
+- Decay on by default for the named unstable particles: accepted on 2026-12-06. The charge of a decayed
+  particle stays in E (Gauss residual includes it): accepted on 2026-12-21 (decision 135).
+- Decay products (decision 136): a decayed pion macro-particle becomes one muon macro-particle (same weight and position,
+  p* = 29.792 MeV/c isotropic in the pion frame, boosted; helicity -1 for mu+ if the muon species has spin), a decayed muon
+  one electron / positron (Michel spectrum; with spin the asymmetry +-P cos(theta) (2x - 1)), in the species named by
+  `decay_products = on | off | <species>`. Products accepted on 2026-12-06, and `on` as the default for the whole VLPL family
+  (accepted 2026-12-06; off = removal): into `<name>_mu` / `<name>_e`, created after the deck species if missing
+  (pi -> pi_mu -> pi_mu_e; Claude's rule after GEM-PIC-RZ). Tests S6 - S9, tests/mpi.sh "pi -> mu -> e". Full tests/mpi.sh:
+  passed on 2026-12-06.
+- Family names (muon_species.md, 2026-12-06): `particle.charge`, `particle.mass` (with units) preferred, old `charge` / `mass`
+  kept; short names mu+- pi+-; `lifetime` overrides the PDG value; `product_lifetime`; a `bunch` of any particle. Differences
+  from the family reference with reasons: docs/specs/species.md, last section. Open for Alexander: the decay scheme differs
+  from GEM-PIC-RZ (per-step probability vs a drawn decay time; removal vs weight loss with products off).
 
 ## Known problems
 - The radial absorbing layer of VLPL-RZ takes energy from a bunch (found 2026-11-26 in the chain test VLPL-RZ ->
@@ -648,8 +757,9 @@ sort, `src/tiles.*`) equal to round-off, bit-identical with `numerics.sort_every
 - Open x boundary: the Gauss residual and max|div B| skip the last cell at an open right edge (not a
   Gauss point: it needs the fields beyond the edge). Leaving particles: fixed (decision 21, test 11b).
 - GPU deposition: global atomics (`auto`); the box deposit is correct but 1.17x slower on the RTX
-  5090 (tenth GPU check, decisions 26-27). Four halo exchanges per step (pinned host staging, or
-  CUDA-aware MPI with `VLPL_CUDA_AWARE=1`), not overlapped with the push.
+  5090 (tenth GPU check, decisions 26-27). Halo exchanges by pinned host staging or
+  CUDA-aware MPI (`VLPL_CUDA_AWARE=1`); the current guard exchanges overlap the interior push since gpu-overlap
+  (decision 92, `VLPL_OVERLAP=0` off).
 - Fixed after the third GPU check: `deposit = auto` picks the coloured tiles only with at least as many
   tiles per colour as threads (it was 4x slower than global on 32 x 16 x 16 cells at 20 threads); the
   tiled-deposit tests are skipped in the CUDA build (169 s there). Cost: on the full streaming deck at

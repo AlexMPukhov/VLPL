@@ -15,8 +15,8 @@
 #include "sim.hpp"
 
 namespace {
-Config deck_config(const std::string& text, const char* path) {
-    if (FILE* f = std::fopen(path, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+Config deck_config(const std::string& text, const std::string& path) {
+    if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     Deck dk = Deck::read(path);
     return Config::from_deck(dk);
 }
@@ -38,7 +38,7 @@ static void medium_deck(Comm& comm) {
         "numerics {\n solver = irip\n}\n"
         "medium glass {\n model = lorentz\n permittivity = 2.25\n resonance = 3\n profile = x >= 0.825 um\n}\n"
         "output {\n dir = medium_tmp_out\n}\n";
-    Config c = deck_config(base, "medium_tmp.deck");
+    Config c = deck_config(base, tmp_deck("medium_tmp.deck"));
     const double k0 = 2 * M_PI;
     const bool dens = c.media.size() == 1 && std::abs(c.media[0].density - 10) < 1e-12 && c.media[0].w0 == 3;
     Simulation sim(c, comm);
@@ -56,7 +56,7 @@ static void medium_deck(Comm& comm) {
           dens && std::abs(fx - 0.25) < 1e-14 && std::abs(fy - 0.75) < 1e-14, fmt("Jx %.4f", fx) + fmt(", Jy %.4f", fy));
     (void)k0;
     int rejected = 0;
-    Deck dk = Deck::read("medium_tmp.deck");
+    Deck dk = Deck::read(tmp_deck("medium_tmp.deck"));
     for (const char* o : {"numerics.solver=rip_cc", "numerics.closure=o5", "medium glass.resonance=0", "medium glass.model=drude",
                           "medium glass.supersample=0"}) {
         Deck x = dk;
@@ -64,7 +64,7 @@ static void medium_deck(Comm& comm) {
         try { Config::from_deck(x); } catch (const std::exception&) { ++rejected; }
     }
     check("medium: rip_cc, o5, resonance 0, drude with permittivity, supersample 0 rejected", rejected == 5, fmt("rejected %.0f of 5", rejected));
-    if (comm.rank == 0) std::remove("medium_tmp.deck");
+    std::remove(tmp_deck("medium_tmp.deck").c_str());
 }
 
 // L6. The Gauss law with particles plus media (the medium charge -div P): a hot plasma half overlapping a 50 n_c Drude layer
@@ -82,7 +82,7 @@ static void medium_gauss_particles(Comm& comm) {
             "medium {\n density = 50\n collision_frequency = 0.3\n profile = x > 0.3 um && x < 0.62 um\n}\n"
             "medium glass {\n model = lorentz\n density = 4\n resonance = 2\n profile = x > 0.62 um && y < 0.2 um\n}\n"
             "output {\n dir = medium_tmp_out\n}\n";
-        Config c = deck_config(t, "medium_tmp.deck");
+        Config c = deck_config(t, tmp_deck("medium_tmp.deck"));
         Simulation sim(c, comm);
         sim.init();
         const double e0 = sim_total(sim, comm);
@@ -103,13 +103,14 @@ static void medium_gauss_particles(Comm& comm) {
         check(std::string("medium: Gauss law with particles plus media, 3D, ") + (implicit ? "implicit mover (W + K conserved)" : "explicit mover"),
               ok, info);
     }
-    if (comm.rank == 0) std::remove("medium_tmp.deck");
+    std::remove(tmp_deck("medium_tmp.deck").c_str());
 }
 
 // L7. RZ per mode: random fields in modes 0..2 and random axisymmetric media (wp dt <= 10, collisions, Lorentz) on a stretched
 //     radial grid at dz = 2.5 dr: W + K + dissipated constant to the solve tolerance; then the Gauss law with a plasma column
 //     and a medium (deck, m = 0, 1, explicit mover).
 static void medium_rz(Comm& comm) {
+  for (double th : {0.5, 0.75, 1.0, -1.0}) {   // decision 145: numerics.medium_theta (1/2 = Crank-Nicolson, the original test; -1 auto)
     const int M = 3;
     Domain d = rz_domain(comm, 10, 14, M, 0.4, 0.16, true, Solver::IRip);
     FieldsRZ F(d, M, rz_radial_grid(14, 0.16, 0.8, 1.15));
@@ -132,6 +133,7 @@ static void medium_rz(Comm& comm) {
     Md.resize(d);
     Md.rz = true;
     Md.tol = 1e-13;
+    Md.theta = th;
     const RadialGrid& g = F.grid();
     Md.weights.resize(size_t(3 * d.n[1]));
     for (int j = 0; j < d.n[1]; ++j) {
@@ -165,10 +167,12 @@ static void medium_rz(Comm& comm) {
         F.step(comm);
         worst = std::max(worst, std::abs(tot() / e0 - 1));
     }
-    check("medium RZ: W + K + dissipated, random fields in modes 0..2, random media (wp dt <= 10), stretched grid, dz = 2.5 dr",
+    check("medium RZ: W + K + dissipated, random fields in modes 0..2, random media (wp dt <= 10), stretched grid, dz = 2.5 dr" +
+              std::string(th == 0.5 ? "" : th < 0 ? ", theta = auto" : fmt(", theta = %g", th)),
           worst < 1e-10 && Md.stats.unconverged == 0,
           fmt("max |E/E0 - 1| %.1e", worst) + fmt(", dissipated %.3f E0", Md.dissipated / e0) +
               fmt(", GMRES %.1f per step", double(Md.stats.iterations) / Md.stats.solves));
+  }
     // the Gauss law with particles and a medium (m = 0, 1)
     const std::string t =
         "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 16\n nr = 12\n dz = 0.1 um\n dr = 0.05 um\n t_end = 3 fs\n}\n"
@@ -178,7 +182,7 @@ static void medium_rz(Comm& comm) {
         "species i {\n charge = 1\n mass = 1836\n density = 2\n rmax = 0.3 um\n zmax = 0.9 um\n ppc_r = 4\n ppc_theta = 8\n mobile = false\n}\n"
         "medium {\n density = 30\n collision_frequency = 0.2\n profile = z > 0.6 um && z < 1.2 um && r < 0.4 um\n}\n"
         "output {\n dir = medium_tmp_out\n}\n";
-    Config c = deck_config(t, "medium_tmp.deck");
+    Config c = deck_config(t, tmp_deck("medium_tmp.deck"));
     Simulation sim(c, comm);
     sim.init();
     double gd = 0;
@@ -188,7 +192,7 @@ static void medium_rz(Comm& comm) {
     }
     check("medium RZ: Gauss law with a plasma column plus a medium, m = 0, 1", gd < 1e-12 && sim.medium->stats.unconverged == 0,
           fmt("Gauss %.1e", gd) + fmt(", GMRES %.1f per solve", double(sim.medium->stats.iterations) / sim.medium->stats.solves));
-    if (comm.rank == 0) std::remove("medium_tmp.deck");
+    std::remove(tmp_deck("medium_tmp.deck").c_str());
 }
 
 // L8. A parabolic plasma mirror (100 n_c, 2D, s-pol; omega_p dt = 5.2 / 3.9 at lambda/12 / 16): a wide pulse along +x (2D Gaussian
@@ -339,13 +343,13 @@ static void metal_irip(Comm& comm) {
             "numerics {\n solver = irip\n medium_tol = 1e-12\n}\n"
             "metal {\n function = x - 14 um\n}\n"
             "output {\n dir = medium_tmp_out\n}\n";
-        Config c = deck_config(t, "medium_tmp.deck");
+        Config c = deck_config(t, tmp_deck("medium_tmp.deck"));
         const double wd = 10.0 / c.dt();
         const bool cfg_ok = c.media.size() == 1 && c.media[0].name == "metal" && std::abs(c.media[0].density / (wd * wd) - 1) < 1e-12 &&
                             c.metal.medium && !c.metal.on;
         bool rejected = false;                         // particles = absorb: accepted in Cart3D / 2D (L9e)
         {
-            Deck x = Deck::read("medium_tmp.deck");
+            Deck x = Deck::read(tmp_deck("medium_tmp.deck"));
             x.override_from("metal.particles=absorb");
             try {
                 const Config ca = Config::from_deck(x);
@@ -402,7 +406,7 @@ static void metal_irip(Comm& comm) {
             "species i {\n charge = 1\n mass = 1836\n density = 2\n xmax = 0.5 um\n ppc_x = 2\n ppc_y = 2\n ppc_z = 2\n mobile = false\n}\n"
             "metal {\n function = (x - 0.3 um) * (0.62 um - x)\n}\n"
             "output {\n dir = medium_tmp_out\n}\n";
-        Config c = deck_config(t, "medium_tmp.deck");
+        Config c = deck_config(t, tmp_deck("medium_tmp.deck"));
         Simulation sim(c, comm);
         sim.init();
         auto count = [&] {
@@ -432,7 +436,7 @@ static void metal_irip(Comm& comm) {
             };
             cut("metal {\n", "metal {\n particles = absorb\n");
             if (flat) { cut(" nz = 6\n", ""); cut(" dz = 0.05 um\n", ""); cut(" ppc_z = 2\n", ""); cut("grid {\n", "grid {\n geometry = cartesian2d\n"); }
-            Config ca = deck_config(ta, "medium_tmp.deck");
+            Config ca = deck_config(ta, tmp_deck("medium_tmp.deck"));
             Simulation sa(ca, comm);
             sa.init();
             auto cnt = [&](int q) {
@@ -481,10 +485,10 @@ static void metal_irip(Comm& comm) {
             (v == 0 ? "rings {\n r_in = 0.2 um\n r_out = 0.45 um\n period = 0.6 um\n gap = 0.2 um\n z_start = 0.2 um\n z_end = 1.4 um\n}\n"
                     : "metal {\n function = min(min(r - 0.2 um, 0.45 um - r), min(z - 0.2 um, 0.6 um - z))\n}\n") +
             "output {\n dir = medium_tmp_out\n}\n";
-        Config c = deck_config(t, "medium_tmp.deck");
+        Config c = deck_config(t, tmp_deck("medium_tmp.deck"));
         bool rejected = false;                         // RZ: a function of phi; particles = absorb (not in RZ irip yet)
         {
-            Deck x = Deck::read("medium_tmp.deck");
+            Deck x = Deck::read(tmp_deck("medium_tmp.deck"));
             x.override_from(v == 1 ? "metal.function=min(r - 0.2 um, 0.45 um - r) * cos(2 * phi)" : "rings.particles=absorb");
             try { Config::from_deck(x); } catch (const std::exception&) { rejected = true; }
         }
@@ -511,7 +515,7 @@ static void metal_irip(Comm& comm) {
               fmt("wp^2 inside %.4g, in the gap %.1g", in, out) + fmt(", Gauss %.1e", g) +
                   fmt(", GMRES %.1f per solve", double(sim.medium->stats.iterations) / sim.medium->stats.solves));
     }
-    if (comm.rank == 0) std::remove("medium_tmp.deck");
+    std::remove(tmp_deck("medium_tmp.deck").c_str());
 }
 
 void test_medium2(Comm& comm) {

@@ -129,6 +129,7 @@ static void solid_target(Comm& comm) {
 // S4. The filter (filter.hpp) on its own, periodic and open x: rho of a wave along x, y, z gets cos^2(k h / 2) per pass;
 //     a divergence-free J (a discrete curl) is unchanged; the total charge is kept with open x.
 static void solid_filter(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     Domain d;
     d.N[0] = 16; d.N[1] = 12; d.N[2] = 10;
     d.h[0] = 0.3; d.h[1] = 0.5; d.h[2] = 0.45;
@@ -295,6 +296,7 @@ static void solid_filter_radiation(Comm& comm) {
             c.N[0] = 32; c.N[1] = 16; c.N[2] = 16;
             c.h[0] = 0.3; c.h[1] = 0.6; c.h[2] = 0.6;
             c.solver = sv == 0 ? Solver::RipCC : Solver::IRip;
+            c.mpi[1] = c.mpi[2] = 1;                  // the projection and iRIP need ranks along x only
             c.t_end = 41 * c.h[0];
             c.check();
             Simulation sim(c, comm);
@@ -640,6 +642,7 @@ static void solid_nci_filter(Comm& comm) {
         c.t_end = 299 * c.h[0];
         c.filter_passes = run ? 1 : 0;
         c.filter_binomial = run == 2;
+        c.mpi[1] = c.mpi[2] = 1;                              // the projection needs ranks along x only
         SpeciesConfig e = species("e", -1, 1, 0.01), p = species("p", 1, 1836, 0.01);
         for (SpeciesConfig* s : {&e, &p})
             for (int a = 0; a < 3; ++a) { s->ppc[a] = 2; s->u0[a] = a ? 0.0 : -10.0; }

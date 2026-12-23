@@ -147,10 +147,10 @@ void beam_file(Comm& comm) {
     for (int a = 0; a < 2; ++a) epsref[a] = std::sqrt(s[a][0] / W * s[a][1] / W - s[a][2] * s[a][2] / (W * W));   // um
     const double Qref = W * QE, sigz = std::sqrt(sz2 / W);
 
-    const char* rzdeck = "test_rz_structure_beam.deck";
-    const char* cdeck = "test_rz_structure_beam3d.deck";
+    const std::string rzdeck = tmp_deck("test_rz_structure_beam.deck");
+    const std::string cdeck = tmp_deck("test_rz_structure_beam3d.deck");
     const double xoff = 5, yoff = -4;                               // um
-    if (comm.rank == 0) {
+    {
         write_deck(rzdeck, "grid {\n geometry = rz\n modes = 2\n lambda0 = 100 um\n nz = 500\n nr = 25\n dz = 2 um\n dr = 4 um\n"
                            " boundary_z = open\n t_end = 6.6 fs\n}\nnumerics {\n solver = rip_cc\n}\n"
                            "species beam {\n file = test_rz_structure_beam.h5\n z_center = 500 um\n x_offset = 5 um\n y_offset = -4 um\n}\n"
@@ -205,33 +205,6 @@ void beam_file(Comm& comm) {
     check("rz structure R2a: openPMD import in RZ = moments of the written beam (Q, centroid at z_center + offsets, eps_n x y, "
           "sigma_z, gamma)", worst < 1e-10, fmt("max rel. error %.1e", worst) + fmt(", %.0f particles", v[9]));
 
-    // (b) the Cart3D import of the same file, particle by particle (the gather to rank 0 keeps the file order per rank)
-    {
-        Config c3 = Config::from_deck(Deck::read(cdeck));
-        Simulation s3(c3, comm);
-        s3.init();
-        std::vector<double> Q[Species::NC];
-        for (int q = 0; q < Species::NC; ++q) Q[q] = s3.species[0].get(q);
-        // compare as sorted lists of (z, x, y, uz, ux, uy, w) tuples, gathered over the ranks
-        auto tuples = [&](const std::vector<double>* A, double yc, double zc) {
-            std::vector<std::vector<double>> t;
-            for (size_t p = 0; p < A[0].size(); ++p)
-                t.push_back({A[Species::X][p], A[Species::Y][p] - yc, A[Species::Z][p] - zc, A[Species::UX][p], A[Species::UY][p],
-                             A[Species::UZ][p], A[Species::W][p]});
-            std::sort(t.begin(), t.end());
-            return t;
-        };
-        const double yc = 64e-6 * k0, zc = 64e-6 * k0;
-        const auto a = tuples(P, 0, 0), b = tuples(Q, yc, zc);
-        double d = a.size() == b.size() ? 0.0 : 1.0, cnt[2] = {double(a.size()), double(b.size())};
-        for (size_t p = 0; p < a.size() && p < b.size(); ++p)
-            for (int q = 0; q < 7; ++q) d = std::max(d, std::abs(a[p][size_t(q)] - b[p][size_t(q)]) / (std::abs(b[p][size_t(q)]) + 1e-3));
-        comm.allreduce_sum(cnt, 2);
-        const double dmax = comm.allreduce_max(d);
-        check("rz structure R2b: RZ import = Cart3D import of the same file (axes (x, y, z) -> (z, x, y))", dmax < 1e-12 && cnt[0] == cnt[1],
-              fmt("max rel. difference %.1e", dmax) + fmt(", particles %.0f", cnt[0]) + fmt(" / %.0f", cnt[1]));
-    }
-
     // (c) beam_slices after one step
     sim.step();
     double sq = 0, sx = 0, sy = 0;
@@ -254,7 +227,53 @@ void beam_file(Comm& comm) {
     const double eq = std::abs(sq * 1e-12 / Qref - 1), ex = std::abs(sx / sq - xoff - m1[0]) / 6, ey = std::abs(sy / sq - yoff - m1[1]) / 5;
     check("rz structure R2c: beam_slices in RZ: sum of the slice charges = Q, <x>, <y> = the centroid", eq < 1e-7 && ex < 1e-5 && ey < 1e-5,
           fmt("Q %.1e", eq) + fmt(", <x> %.1e", ex) + fmt(", <y> %.1e (of sigma)", ey));
-    if (comm.rank == 0) { std::remove(path.c_str()); std::remove(rzdeck); std::remove(cdeck); }
+
+    // (b) the Cart3D import of the same file, particle by particle. After (c): building s3 decomposes the Comm anew (its
+    //     neighbours are those of s3 then; sim must not step after it). The two decompositions differ, so the lists of all
+    //     ranks are gathered and compared whole.
+    {
+        Config c3 = Config::from_deck(Deck::read(cdeck));
+        Simulation s3(c3, comm);
+        s3.init();
+        std::vector<double> Q[Species::NC];
+        for (int q = 0; q < Species::NC; ++q) Q[q] = s3.species[0].get(q);
+        // compare as sorted lists of (z, x, y, uz, ux, uy, w) tuples of all ranks (gathered: 4000 particles)
+        auto tuples = [&](const std::vector<double>* A, double yc, double zc) {
+            const int m = 7;
+            double n = double(A[0].size());
+            std::vector<double> ns(size_t(comm.size));
+            comm.allgather(&n, 1, ns.data());
+            size_t nmax = 0;
+            for (double x : ns) nmax = std::max(nmax, size_t(x));
+            std::vector<double> mine(nmax * m, 0.0), all(nmax * m * size_t(comm.size));
+            for (size_t p = 0; p < A[0].size(); ++p) {
+                const double v[m] = {A[Species::X][p], A[Species::Y][p] - yc, A[Species::Z][p] - zc, A[Species::UX][p],
+                                     A[Species::UY][p], A[Species::UZ][p], A[Species::W][p]};
+                for (int q = 0; q < m; ++q) mine[p * m + size_t(q)] = v[q];
+            }
+            comm.allgather(mine.data(), int(nmax * m), all.data());
+            std::vector<std::vector<double>> t;
+            for (int r = 0; r < comm.size; ++r)
+                for (size_t p = 0; p < size_t(ns[size_t(r)]); ++p) {
+                    const double* x = &all[(size_t(r) * nmax + p) * m];
+                    t.push_back(std::vector<double>(x, x + m));
+                }
+            std::sort(t.begin(), t.end());
+            return t;
+        };
+        const double yc = 64e-6 * k0, zc = 64e-6 * k0;
+        const auto a = tuples(P, 0, 0), b = tuples(Q, yc, zc);
+        double d = a.size() == b.size() ? 0.0 : 1.0;
+        const double cnt[2] = {double(a.size()), double(b.size())};
+        for (size_t p = 0; p < a.size() && p < b.size(); ++p)
+            for (int q = 0; q < 7; ++q) d = std::max(d, std::abs(a[p][size_t(q)] - b[p][size_t(q)]) / (std::abs(b[p][size_t(q)]) + 1e-3));
+        const double dmax = d;                                   // the same on every rank
+        check("rz structure R2b: RZ import = Cart3D import of the same file (axes (x, y, z) -> (z, x, y))", dmax < 1e-12 && cnt[0] == cnt[1],
+              fmt("max rel. difference %.1e", dmax) + fmt(", particles %.0f", cnt[0]) + fmt(" / %.0f", cnt[1]));
+    }
+    std::remove(rzdeck.c_str()); std::remove(cdeck.c_str());
+    comm.barrier();
+    if (comm.rank == 0) std::remove(path.c_str());
 }
 #endif
 
@@ -263,9 +282,9 @@ void beam_file(Comm& comm) {
 //     of 2 g(xi + 2 t_n) dt (computed here) -> int g du; F_z, F_y stay 0. The radial edge is far: the wave stays uniform
 //     near the axis.
 void wake_probe(Comm& comm) {
-    const char* deck = "test_rz_structure_wake.deck";
+    const std::string deck = tmp_deck("test_rz_structure_wake.deck");
     const double lam = 1e-6, k0 = 2 * M_PI / lam, L = 1e6 / k0;   // code length in um
-    if (comm.rank == 0) {
+    {
         std::ostringstream o;
         o.precision(17);
         o << "grid {\n geometry = rz\n modes = 2\n lambda0 = 1 um\n nz = 200\n nr = 110\n dz = " << 0.5 * L << " um\n dr = " << L
@@ -323,16 +342,16 @@ void wake_probe(Comm& comm) {
     check("rz structure R3: wake probe off the axis (all modes) = sum of 2 g(xi + 2 t) dt, backward plane wave",
           e < 1e-6 * peak && other < 1e-6 * peak && std::abs(peak / integral - 1) < 1e-4,
           fmt("max error %.1e", e / peak) + fmt(", V_z, V_y %.1e", other / peak) + fmt(", peak %.8f", peak) + fmt(" vs int g = %.8f", integral));
-    if (comm.rank == 0) std::remove(deck);
+    std::remove(deck.c_str());
 }
 
 // R4. Deck path: the RZ keys (quadrupole z_start / x_center / y_center, quadrupole_lattice z_offset, wake x / y) are read
 //     in the RZ axes, side_flux is rejected in RZ.
 void deck_keys(Comm& comm) {
-    const char* deck = "test_rz_structure_keys.deck";
+    const std::string deck = tmp_deck("test_rz_structure_keys.deck");
     const char* lat = "test_rz_structure_lattice.txt";
-    if (comm.rank == 0) {
-        write_deck(lat, "# z_start length gradient\n0.01 0.02 100\n0.04 0.02 -100\n");
+    if (comm.rank == 0) write_deck(lat, "# z_start length gradient\n0.01 0.02 100\n0.04 0.02 -100\n");
+    {
         write_deck(deck, "grid {\n geometry = rz\n modes = 2\n lambda0 = 100 um\n nz = 20\n nr = 10\n dz = 10 um\n dr = 20 um\n"
                          " boundary_z = open\n t_end = 10 fs\n}\nnumerics {\n solver = rip_cc\n}\nwindow {\n start = 0 fs\n velocity = 1\n}\n"
                          "quadrupole Q1 {\n z_start = 1 mm\n length = 2 mm\n gradient = 50\n x_center = 30 um\n y_center = -20 um\n}\n"
@@ -357,7 +376,7 @@ void deck_keys(Comm& comm) {
         e = std::max({e, std::abs(c.wakes[0].y / um - 40) / 40, std::abs(c.wakes[0].z / um + 10) / 10});
     }
     bool rejected = false;
-    if (comm.rank == 0) {
+    {
         std::ofstream f(deck, std::ios::app);
         f << "side_flux {\n every = 10\n}\n";
     }
@@ -365,7 +384,9 @@ void deck_keys(Comm& comm) {
     try { Config::from_deck(Deck::read(deck)); } catch (const std::exception& ex) { rejected = std::string(ex.what()).find("Cart3D") != std::string::npos; }
     check("rz structure R4: deck keys in the RZ axes (quadrupole, quadrupole_lattice, wake); side_flux rejected in RZ",
           ok && e < 1e-12 && rejected, fmt("max rel. error %.1e", e));
-    if (comm.rank == 0) { std::remove(deck); std::remove(lat); }
+    std::remove(deck.c_str());
+    comm.barrier();   // the other ranks have read the lattice file
+    if (comm.rank == 0) std::remove(lat);
 }
 }  // namespace
 

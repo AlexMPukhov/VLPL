@@ -56,7 +56,7 @@ numerical dispersion. Put the laser or beam along it.
 | variant | deck | take it when |
 |---|---|---|
 | VLPL-RIP | Cartesian (3D default, or `grid.geometry = cartesian2d`), `numerics.solver = rip_cc` | transverse cells coarser than the longitudinal one: dx^2 (1/dy^2 + 1/dz^2) + (omega_p dt)^2 / 4 < 1 (3D: h_perp > 1.42 dx) |
-| VLPL-iRIP | Cartesian, `numerics.solver = irip` | h_perp < c dt: boosted frame with gamma >~ 2, tight focus, harmonics, fine transverse structure; needs omega_p dt < 2 only; MPI ranks along x only |
+| VLPL-iRIP | Cartesian, `numerics.solver = irip` | h_perp < c dt: boosted frame with gamma >~ 2, tight focus, harmonics, fine transverse structure; needs omega_p dt < 2 only; MPI ranks along x, and along y, z with `grid.mpi_y`, `grid.mpi_z` (keep P_x <= ~32) |
 | VLPL-RZ | `grid.geometry = rz`, `numerics.solver = rip_cc` | round driver, `grid.dz` well below `grid.dr` (dr >= 4 dz with 2 modes) |
 | VLPL-iRZ | `grid.geometry = rz`, `numerics.solver = irip` | RZ with dz comparable to or above dr, many modes, boosted frame |
 

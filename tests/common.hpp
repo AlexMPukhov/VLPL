@@ -8,6 +8,9 @@
 extern int failures;
 void check(const std::string& name, bool ok, const std::string& info);
 std::string fmt(const char* f, double a, double b = 0);
+// the name of a temporary deck of this rank, "<name>.<rank>": with one shared file a rank could read the deck while another
+// truncated it to write the next one (test_hybrid on 4 ranks: "missing key grid.lambda0")
+std::string tmp_deck(const std::string& name);
 
 // Host mirror of a device field: read with H(f), modify, write back with put().
 struct H {
@@ -20,16 +23,19 @@ struct H {
 void test_window(Comm& comm);              // tests/test_window.cpp
 void test_profile(Comm& comm);             // tests/test_profile.cpp
 void test_deck(Comm& comm);                // tests/test_deck.cpp (common input standard)
+void test_safety(Comm& comm);              // tests/test_safety.cpp (safe defaults, warnings, energy balance)
 void test_beam(Comm& comm);                // tests/test_beam.cpp
 void test_diag(Comm& comm);                // tests/test_diag.cpp
 void test_lumi(Comm& comm);                // tests/test_lumi.cpp
 void test_free_space(Comm& comm);          // tests/test_free_space.cpp
+void test_irip_zsplit(Comm& comm);         // tests/test_irip_zsplit.cpp (decision 144)
 void test_pml(Comm& comm);                 // tests/test_pml.cpp
 void test_laser(Comm& comm);               // tests/test_laser.cpp
 void test_openpmd(Comm& comm);             // tests/test_openpmd.cpp
 void test_lasy(Comm& comm);                // tests/test_lasy.cpp
 void test_yee(Comm& comm);                 // tests/test_yee.cpp
 void test_irip(Comm& comm);                // tests/test_irip.cpp
+void test_irip_ysplit(Comm& comm);         // tests/test_irip_ysplit.cpp (decision 144)
 void test_rz(Comm& comm);                  // tests/test_rz.cpp
 void test_rz_grid(Comm& comm);             // tests/test_rz_grid.cpp
 void test_xflux(Comm& comm);               // tests/test_xflux.cpp
@@ -60,9 +66,18 @@ void test_analytic(Comm& comm);           // tests/test_analytic.cpp (analytic l
 void test_ionization(Comm& comm);         // tests/test_ionization.cpp (field ionization, decision 86)
 void test_plasma_state(Comm& comm);       // tests/test_plasma_state.cpp (plasma state from a file, decision 130)
 void test_hybrid(Comm& comm);             // tests/test_hybrid.cpp (hybrid fluid markers, decision 132)
+void test_hybrid_kinds(Comm& comm);       // tests/test_hybrid_kinds.cpp (several kinds of markers, decision 140)
+void test_fi_transport(Comm& comm);       // tests/test_fi_transport.cpp (fast-electron transport in hybrid markers, fast ignition)
+void test_stiff_medium(Comm& comm);       // tests/test_stiff_medium.cpp (stiff collisional Drude medium in iRIP, gap 3)
+void test_species(Comm& comm);            // tests/test_species.cpp (named particles, any q/m, decay; decision 135)
 void test_boost(Comm& comm);               // tests/test_boost.cpp (boosted frame, decision 87)
 void test_boost_antenna(Comm& comm);       // tests/test_boost_antenna.cpp (lab-fixed laser antenna, decision 89)
 void test_overlap(Comm& comm);             // tests/test_overlap.cpp (multi-GPU migration, guard exchange, split push; decision 92)
 void test_qed(Comm& comm);                 // tests/test_qed.cpp (spin-resolved QED, decision 93)
 void test_collisions(Comm& comm);          // tests/test_collisions.cpp (binary collisions, decision 94)
 void test_pairs(Comm& comm);               // tests/test_pairs.cpp (Breit-Wheeler pairs, decision 96)
+
+// Totals over the ranks for checks that compare with a whole-box reference (one rank holds only its slab)
+inline double sum_ranks(Comm& comm, double v) { comm.allreduce_sum(&v, 1); return v; }
+inline double max_ranks(Comm& comm, double v) { return comm.allreduce_max(v); }
+inline double min_ranks(Comm& comm, double v) { return -comm.allreduce_max(-v); }

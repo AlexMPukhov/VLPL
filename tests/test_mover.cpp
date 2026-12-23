@@ -4,9 +4,18 @@
 #include <cstdio>
 #include <fstream>
 #include <random>
+#include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "common.hpp"
 #include "deck.hpp"
+#include "expr.hpp"
+#include "filter.hpp"
+#include "medium.hpp"
+#include "fixed_sum.hpp"
 #include "implicit_mover.hpp"
+#include "particles.hpp"
 #include "rz.hpp"
 #include "sim.hpp"
 
@@ -221,10 +230,29 @@ static void mover_config() {
     { Config x = c; x.order = 1; expect_reject(x); }
     { Config x = c; x.o5 = true; expect_reject(x); }
     { Config x = c; x.solver = Solver::RipCC; expect_reject(x); }
-    { Config x = c; x.filter_passes = 1; expect_reject(x); }
+    { Config x = c; x.filter_passes = 1; x.filter_local = true; expect_reject(x); }   // binomial is accepted (decision 137)
     { Config x = c; x.pml.on[1] = true; x.periodic[1] = false; x.pml.cells = 4; expect_reject(x); }
     { Config x = c; x.mover_implicit = false; expect_reject(x); }        // explicit at omega_p dt = 5: unstable
     check("mover: omega_p dt = 5 accepted, unsupported options rejected", ok && rejected == 6, fmt("rejected %.0f of 6", rejected));
+    {   // decision 137: with hybrid markers the current filter only with the implicit mover, whose particles feel T^t E: the
+        // medium force uses the same field. The explicit pusher feels E itself and stays refused (it added 6 % of the laser
+        // energy in the check of a foil run)
+        auto refusal = [&](bool implicit) {
+            Config x = c;
+            x.filter_passes = 2;
+            x.hybrid.on = true;
+            x.mover_implicit = implicit;
+            std::string msg;
+            try { x.check(); } catch (const std::exception& e) { msg = e.what(); }
+            return msg;
+        };
+        const std::string mi = refusal(true), me = refusal(false);
+        const bool ok_i = mi.find("hybrid: not with numerics.filter_passes") == std::string::npos;
+        const bool ok_e = me.find("hybrid: not with numerics.filter_passes") != std::string::npos;
+        check("mover: filter_passes with hybrid markers accepted with the implicit mover, rejected with the explicit pusher",
+              ok_i && ok_e, (ok_i ? std::string("implicit accepted") : "implicit: " + mi.substr(0, 60)) +
+              (ok_e ? std::string(", explicit rejected") : ", explicit: " + (me.empty() ? std::string("accepted") : me.substr(0, 60))));
+    }
 }
 
 // M6. RZ (decision 82): the work field of the RZ box step, W^{n+1} - W^n = -dt sum_m w_m dV J_m . Et_m, with random fields
@@ -294,7 +322,7 @@ static void mover_rz_work_field(Comm& comm) {
 //     order): Gauss law at round-off, W + K to 1e-2 over the run, at most 8 of 30 steps unconverged (10 runs: 5e-5 ... 4.8e-3,
 //     2 ... 5 steps). Unsupported RZ options rejected (m >= 2: decision 82).
 static void mover_rz_plasma(Comm& comm) {
-    const char* path = "mover_rz_tmp.deck";
+    const std::string path = tmp_deck("mover_rz_tmp.deck");
     for (int run = 0; run < 3; ++run) {
         const int stretched = run == 1, m1 = run == 2;
         {
@@ -359,16 +387,267 @@ static void mover_rz_plasma(Comm& comm) {
         try { Config::from_deck(x); } catch (const std::exception&) { ++rejected; }
     }
     check("mover RZ: shape 1, closure o5, current filter, modes = 3 rejected", rejected == 4, fmt("rejected %.0f of 4", rejected));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
 }
 
-void test_mover(Comm& comm) {
-    mover_work_field(comm);
+// M8. Order-independent deposits (decision 133). (a) The 128-bit fixed-point adder (fixed_sum.hpp): 200003 values of mixed
+//     sign and magnitude (1e-8 ... 1) into 7 cells, added in parallel in the natural and in a permuted order: the same bits,
+//     and the sums of a compensated long double reference to 1e-15 of each cell's absolute content; pairs +v, -v in an eighth
+//     cell sum to exactly 0. (b) The implicit mover (hot plasma at omega_p dt = 3, mobile electrons and ions, 2D and 3D, shape
+//     3, 10 steps) with 1 thread and with all threads: fields, particles and rho the same bits (before decision 133 the
+//     atomic double deposits made them differ from the first step on).
+static void mover_deterministic(Comm& comm) {
+    {
+        Domain d;
+        d.N[0] = 16; d.N[1] = 4; d.N[2] = 1;
+        d.h[0] = 0.4; d.h[1] = 0.3; d.h[2] = 1.0;
+        d.flat = true;
+        d.ng = 3;
+        d.solver = Solver::IRip;
+        const int want[3] = {1, 1, 1};
+        comm.decompose(d, want);
+        const long N = 200003;                          // prime: p -> 7919 p mod N is a permutation
+        std::vector<double> v(size_t(2 * N));
+        std::vector<int> cell(size_t(2 * N));
+        std::mt19937_64 rng(11);
+        std::uniform_real_distribution<double> u(0, 1);
+        for (long p = 0; p < N; ++p) {
+            v[size_t(p)] = (u(rng) < 0.5 ? -1 : 1) * std::pow(10.0, -8 * u(rng));
+            cell[size_t(p)] = int(p % 7);
+            v[size_t(N + p)] = (p % 2 ? -1 : 1) * v[size_t(p - p % 2)];   // +v, -v pairs
+            cell[size_t(N + p)] = 7;
+        }
+        v[size_t(2 * N - 1)] = 0;                       // N is odd: the last +v has no partner
+        Buf<double> bv(v.size());
+        Buf<int> bc(cell.size());
+        bv.from_host(v.data(), 0, v.size());
+        bc.from_host(cell.data(), 0, cell.size());
+        Field f(d);
+        Field* const ff[1] = {&f};
+        FixedDeposit acc;
+        std::vector<double> got[2];
+        for (int order = 0; order < 2; ++order) {
+            const Fx128Add add = acc.begin(ff, 1, 2.0 * N);
+            const FV F = f.view();
+            const double* V = bv.data();
+            const int* C = bc.data();
+            par_for(2 * N, [=] HD(long q) {
+                const long p = order ? (q < N ? (7919 * q) % N : N + (7919 * (q - N)) % N) : q;
+                add(&F(C[p], 0, 0), V[p]);
+            });
+            acc.end(ff, 1, false);
+            const std::vector<double> h = f.host();
+            for (int c = 0; c < 8; ++c) got[order].push_back(h[f.idx(c, 0, 0)]);
+        }
+        double err = 0;
+        for (int c = 0; c < 7; ++c) {
+            long double s = 0, k = 0, a = 0;            // Neumaier summation in long double
+            for (long p = c; p < N; p += 7) {
+                const long double x = v[size_t(p)], t = s + x;
+                k += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+                s = t;
+                a += std::fabs(x);
+            }
+            err = std::max(err, double(std::fabs((long double)got[0][size_t(c)] - (s + k)) / a));
+        }
+        const bool same = std::memcmp(got[0].data(), got[1].data(), 8 * sizeof(double)) == 0;
+        check("mover: 128-bit fixed-point deposit, 2e5 values of 1e-8 ... 1 in two orders: same bits, long double reference, +v -v = 0",
+              same && err < 1e-15 && got[0][7] == 0.0,
+              fmt("max |sum - ref| / sum |v| %.1e", err) + (same ? "" : ", the orders differ") + fmt(", +v -v sum %.1e", got[0][7]));
+    }
+#ifdef _OPENMP
+    const int nmax = omp_get_max_threads();
+#else
+    const int nmax = 1;
+#endif
+    auto run = [&](bool flat, int nt) {
+#ifdef _OPENMP
+        omp_set_num_threads(nt);
+#else
+        (void)nt;
+#endif
+        Config c = plasma_config(flat, 3.0, 0.5, 3);
+        c.species[1].mobile = true;
+        for (int a = 0; a < 3; ++a) c.species[1].uth[a] = 0.02;
+        c.t_end = 10 * c.dt();
+        c.check();
+        Simulation sim(c, comm);
+        sim.init();
+        while (!sim.finished()) sim.step();
+        std::vector<double> out;
+        auto put = [&](const std::vector<double>& x) { out.insert(out.end(), x.begin(), x.end()); };
+        for (Field* f : {&sim.fields->ex, &sim.fields->ey, &sim.fields->ez, &sim.fields->bx, &sim.fields->by, &sim.fields->bz})
+            put(f->host());
+        for (Species& s : sim.species)
+            for (int a = Species::X; a <= Species::UZ; ++a) put(s.get(a));
+        Field rho(sim.dom);
+        rho.fill(0);
+        for (Species& s : sim.species) deposit_rho(s, rho, sim.dom, c.order);
+        put(rho.host());
+        return out;
+    };
+    for (int flat = 0; flat < 2; ++flat) {
+        const std::vector<double> a = run(flat == 1, 1), b = run(flat == 1, nmax);
+        const bool same = a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+        double dmax = 0;
+        if (a.size() == b.size())
+            for (size_t q = 0; q < a.size(); ++q) dmax = std::max(dmax, std::abs(a[q] - b[q]));
+        check(std::string("mover: ") + (flat ? "2D" : "3D") + " hot plasma, 10 steps, 1 thread vs " + std::to_string(nmax) +
+                  " threads: fields, particles and rho the same bits" + (nmax == 1 ? " (only 1 thread available)" : ""),
+              same, fmt("%.0f values", double(a.size())) + fmt(", max difference %.1e", dmax));
+    }
+#ifdef _OPENMP
+    omp_set_num_threads(nmax);
+#endif
+}
+
+// M10. The transpose of the binomial current filter (decision 137): sum (T J) . E = sum J . (T^t E) over the owned values
+//      for random J and E, open and periodic axes (the masks at an open edge are where T is not symmetric), 2D and 3D,
+//      2 passes, the compensator, and the flat factor; T must change J by a sizeable amount.
+static void mover_filter_adjoint(Comm& comm) {
+    for (int flat = 0; flat < 2; ++flat)
+        for (int var = 0; var < 3; ++var) {
+            Domain d;
+            d.N[0] = 14; d.N[1] = 10; d.N[2] = flat ? 1 : 7;
+            d.h[0] = 0.4; d.h[1] = 0.3; d.h[2] = flat ? 1.0 : 0.25;
+            d.flat = flat == 1;
+            d.periodic[0] = false; d.periodic[1] = flat == 1 ? false : true; d.periodic[2] = flat == 1;
+            d.ng = 4;
+            d.solver = Solver::IRip;
+            const int passes = 2;
+            d.filt_comp = var == 1;
+            set_flat_filter(d, passes, var == 2 ? 3 : 0);
+            const int want[3] = {0, 1, 1};
+            comm.decompose(d, want);
+            Field J[3], E[3], w(d);
+            std::mt19937_64 rng(11 + 3 * flat + var + 100 * comm.rank);
+            std::normal_distribution<double> nd;
+            for (int c = 0; c < 3; ++c)
+                for (Field* f : {&J[c], &E[c]}) {
+                    f->resize(d);
+                    H h(*f);
+                    for (int k = 0; k < d.n[2]; ++k)
+                        for (int j = 0; j < d.n[1]; ++j)
+                            for (int i = 0; i < d.n[0]; ++i) h(i, j, k) = nd(rng);
+                    h.put(*f);
+                }
+            comm.exchange(d, {&E[0], &E[1], &E[2]});
+            Field TJ[3], TE[3];
+            for (int c = 0; c < 3; ++c) { TJ[c].resize(d); TJ[c].assign(J[c]); TE[c].resize(d); TE[c].assign(E[c]); }
+            Field* const pj[3] = {&TJ[0], &TJ[1], &TJ[2]};
+            Field* const pe[3] = {&TE[0], &TE[1], &TE[2]};
+            filter_currents_binomial(pj, w, d, comm, passes);
+            filter_binomial_adjoint(pe, w, d, comm, passes);
+            double s[4] = {0, 0, 0, 0};                   // (T J) . E, J . (T^t E), |T J - J|^2, |J|^2
+            for (int c = 0; c < 3; ++c) {
+                H a(J[c]), b(E[c]), ta(TJ[c]), tb(TE[c]);
+                for (int k = 0; k < d.n[2]; ++k)
+                    for (int j = 0; j < d.n[1]; ++j)
+                        for (int i = 0; i < d.n[0]; ++i) {
+                            s[0] += ta(i, j, k) * b(i, j, k);
+                            s[1] += a(i, j, k) * tb(i, j, k);
+                            s[2] += (ta(i, j, k) - a(i, j, k)) * (ta(i, j, k) - a(i, j, k));
+                            s[3] += a(i, j, k) * a(i, j, k);
+                        }
+            }
+            comm.allreduce_sum(s, 4);
+            const double err = std::abs(s[0] - s[1]) / std::sqrt(s[3] * s[3]), chg = std::sqrt(s[2] / s[3]);
+            const char* vn[3] = {"2 passes", "2 passes + compensator", "2 passes + flat factor L = 3"};
+            check(std::string("mover: transpose of the binomial filter, ") + (flat ? "2D, x and y open" : "3D, x and z open") + ", " +
+                      vn[var],
+                  err < 1e-13 && chg > 0.1, fmt("|(TJ).E - J.(T^t E)| / |J|^2 %.1e", err) + fmt(", |TJ - J| / |J| %.2f", chg));
+        }
+}
+
+// M11. The implicit mover with the binomial filter (decision 137): W + K conserved to the solve tolerance, the Gauss law of
+//      the filtered charge at round-off; hot plasma at omega_p dt = 3, shape 3, 2 passes, 2D and 3D periodic, and 2D with an
+//      open x edge (the plasma in the middle third, 10 steps: no particle and no radiation reaches the edge).
+static void mover_filter_energy(Comm& comm) {
+    for (int cs = 0; cs < 3; ++cs) {
+        const bool flat = cs != 1, open = cs == 2;
+        Config c = plasma_config(flat, 3.0, open ? 0.1 : 0.5, 3);
+        c.filter_passes = 2;
+        if (open) {
+            c.N[0] = 48;
+            c.periodic[0] = false;
+            for (SpeciesConfig& s : c.species) { s.rmin[0] = 16 * c.h[0]; s.rmax[0] = 32 * c.h[0]; }
+        }
+        c.t_end = (open ? 10 : 20) * c.dt();
+        c.check();
+        Simulation sim(c, comm);
+        sim.init();
+        const double e0 = total_energy(sim, comm);
+        double dev = 0, g = 0;
+        while (!sim.finished()) {
+            sim.step();
+            dev = std::max(dev, std::abs(total_energy(sim, comm) / e0 - 1));
+            g = std::max(g, sim.gauss_drift());
+        }
+        const MoverStats& st = implicit_mover_stats(sim);
+        const char* cn[3] = {"2D periodic", "3D periodic", "2D open x"};
+        check(std::string("mover: binomial filter, 2 passes, hot plasma at omega_p dt = 3, ") + cn[cs] + ": W + K, Gauss law",
+              dev < 1e-9 && g < 1e-12 && st.unconverged == 0,
+              fmt("max |E/E0 - 1| %.1e", dev) + fmt(", Gauss %.1e", g) + fmt(", iterations %.1f per step", double(st.iterations) / st.steps));
+    }
+}
+
+
+// M12. The filtered medium (decision 137, variant 2b; set by hybrid markers with the implicit mover and filter_passes > 0, here
+//     set directly): a Drude slab with a transverse step (wp^2 = 20, omega_p dt = 2.2) in the hot plasma of M11, 2 passes. The
+//     field step sees T u, the medium feels T^t Et: W + K + K_medium conserved to the solve tolerances only if both use the same
+//     T (with the medium on the unfiltered E the field work and the medium's work differ); the Gauss law with the filtered
+//     medium charge T (-div P).
+static void mover_filter_medium(Comm& comm) {
+    for (int cs = 0; cs < 2; ++cs) {
+        const bool open = cs == 1;
+        Config c = plasma_config(true, 3.0, open ? 0.1 : 0.5, 3);
+        c.filter_passes = 2;
+        c.medium_tol = 1e-13;
+        if (open) {
+            c.N[0] = 48;
+            c.periodic[0] = false;
+            for (SpeciesConfig& s : c.species) { s.rmin[0] = 16 * c.h[0]; s.rmax[0] = 32 * c.h[0]; }
+        }
+        MediumConfig m;
+        m.density = 20;
+        const double x0 = open ? 18.3 * c.h[0] : 4.3 * c.h[0], x1 = open ? 29.6 * c.h[0] : 11.6 * c.h[0];
+        const UnitFn nou = [](const std::string&, double&) { return false; };
+        m.profile = Expr("(x > " + std::to_string(x0) + ") * (x < " + std::to_string(x1) + ") * (y > 1.1)", {"x", "y", "z"}, nou);
+        c.media = {m};
+        c.t_end = (open ? 10 : 20) * c.dt();
+        c.check();
+        Simulation sim(c, comm);
+        sim.init();
+        sim.medium->set_filter(sim.dom, 2);
+        auto etot = [&] { return total_energy(sim, comm) + sim.medium_energy() + sim.medium->dissipated; };
+        const double e0 = etot();
+        double dev = 0, g = 0, km = 0;
+        while (!sim.finished()) {
+            sim.step();
+            dev = std::max(dev, std::abs(etot() / e0 - 1));
+            g = std::max(g, sim.gauss_drift());
+            km = std::max(km, sim.medium_energy() / e0);
+        }
+        const MoverStats& st = implicit_mover_stats(sim);
+        const MediumStats& ms = sim.medium->stats;
+        const char* cn[2] = {"2D periodic", "2D open x"};
+        check(std::string("mover: filtered medium (2b), Drude slab in a hot plasma, 2 passes, ") + cn[cs] + ": W + K + K_medium, Gauss law",
+              dev < 1e-9 && g < 1e-12 && km > 1e-4 && st.unconverged == 0 && ms.unconverged == 0,
+              fmt("max |E/E0 - 1| %.1e", dev) + fmt(", Gauss %.1e", g) + fmt(", K_medium / E0 up to %.1e", km) +
+              fmt(", medium solve %.1f its", double(ms.iterations) / std::max(1L, ms.solves)) +
+              fmt(", mover %.1f per step", double(st.iterations) / st.steps));
+    }
+}
+void test_mover(Comm& comm) {    mover_work_field(comm);
     mover_rz_work_field(comm);
     mover_config();
+    mover_filter_adjoint(comm);
     if (comm.size > 1) return;
     mover_energy(comm);
+    mover_filter_energy(comm);
+    mover_filter_medium(comm);
     mover_langmuir(comm);
     mover_heating(comm);
     mover_rz_plasma(comm);
+    mover_deterministic(comm);
 }

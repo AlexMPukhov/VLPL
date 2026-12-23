@@ -53,7 +53,7 @@ void assign_ids(Species& sp, unsigned long long salt) {
 
 struct QedSpecies {
     int index = -1;
-    bool spin = false, emit = false;
+    bool spin = false, emit = false, amm = false;
     double qm = -1, anomaly = 0;
     int s0 = -1, chi = -1, id = -1;
     Buf<double> eb;                            // per particle: E, B at x^n, u^{n-1/2} (9)
@@ -64,6 +64,7 @@ struct Qed {
     QedConfig c;
     QedK K;
     Buf<double> fy, fc, fb;                    // device tables (fb: Breit-Wheeler T0, T3, Mb)
+    Buf<double> fa, fg;                        // decision 134: a(chi_e) / (alpha / 2 pi), the birefringence function g(chi_gamma)
     std::vector<QedSpecies> sp;
     int photon = -1;                           // species index of the photons (-1: none)
     Buf<int> cnt, off;
@@ -124,6 +125,11 @@ QedConfig qed_from_deck(const Deck& d, double) {
     q.pair_p = d.str(b, "pair_positrons", "");
     q.pair_selection = d.flag(b, "pair_selection", true);
     q.photon_pol = d.flag(b, "photon_polarization", true);
+    // decision 134: the one-loop corrections, off by default
+    const std::string am = d.str(b, "anomalous_moment", "constant");
+    if (am != "constant" && am != "field_dependent") throw std::runtime_error("qed.anomalous_moment: constant or field_dependent");
+    q.amm = am == "field_dependent";
+    q.birefringence = d.flag(b, "birefringence", false);
     if (q.pair_e.empty() != q.pair_p.empty()) throw std::runtime_error("qed: pair_electrons and pair_positrons together");
     // decision 128: created pairs keep their QED physics unless the deck says otherwise (pair_radiation = false, warned)
     q.pair_radiation = d.flag(b, "pair_radiation", true);
@@ -170,6 +176,17 @@ void qed_check(const Config& c) {
     if (!q.photons.empty()) {
         const int i = find(c, q.photons);
         if (i < 0 || !c.species[size_t(i)].photon) throw std::runtime_error("qed.photons: " + q.photons + " must be a species with kind = photon");
+    }
+    // decision 134: a deck key without an effect is an error
+    if (q.amm) {
+        bool any_spin = false;
+        for (const std::string& n : q.species) any_spin = any_spin || c.species[size_t(find(c, n))].spin.on;
+        if (!any_spin) throw std::runtime_error("qed.anomalous_moment = field_dependent: no species of qed.species has spin");
+        if (!q.precession) throw std::runtime_error("qed.anomalous_moment = field_dependent: needs spin_precession = true");
+    }
+    if (q.birefringence) {
+        if (q.photons.empty()) throw std::runtime_error("qed.birefringence: needs qed.photons (the polarized photons)");
+        if (!q.photon_pol) throw std::runtime_error("qed.birefringence: needs photon_polarization = true");
     }
     if (q.pairs()) {
         if (q.photons.empty()) throw std::runtime_error("qed.pair_electrons / pair_positrons: need qed.photons (the photons that decay)");
@@ -223,6 +240,9 @@ void qed_summary(FILE* f, const Config& c) {
                                                          : add.empty() ? "yes (listed in qed.species)"
                                                                        : ("yes (decision 128: added to qed.species:" + add + ")").c_str());
     }
+    std::fprintf(f, "  qed: anomalous moment %s, vacuum birefringence of the photons %s (decision 134)\n",
+                 q.amm ? "field dependent, a0 a(chi_e)/(alpha/2 pi) (one loop, crossed field)" : "constant (spin_anomaly)",
+                 q.birefringence ? "on (one-loop polarization operator, crossed field)" : "off");
     if (c.boost.on)
         std::fprintf(f, "  qed in the boosted frame (decision 117): rates covariant (chi invariant); photon_min_energy, the "
                         "energies of qed.txt and the spectra in the lab; the deck spin a lab rest-frame spin; qed.txt rows at boosted times\n");
@@ -308,7 +328,12 @@ void qed_kernel(long n, const QedK K, const QedOut O, const double* EB, double* 
             const double n0 = sqrt(e[6] * e[6] + e[7] * e[7] + e[8] * e[8]), n1 = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
             const double nm = sqrt(um[0] * um[0] + um[1] * um[1] + um[2] * um[2]), f = nm > 0 ? 0.5 * (n0 + n1) / nm : 0.0;
             um[0] *= f; um[1] *= f; um[2] *= f;
-            qed_tbmt(qm, a, e, e + 3, um, K.dt, S);
+            double am = a;
+            if (K.amm) {                                     // decision 134: a0 f(chi_e), chi_e from the fields and u^n of this step
+                const double gm = sqrt(1.0 + um[0] * um[0] + um[1] * um[1] + um[2] * um[2]);
+                am = a * qed_amm_factor(K.T, qed_chi(e, e + 3, um, gm, K.hw));
+            }
+            qed_tbmt(qm, am, e, e + 3, um, K.dt, S);
         }
         int made = 0;
         double chi = 0;
@@ -336,6 +361,20 @@ void bw_kernel(long n, const BwK K, const BwOut O, const double* EB, const doubl
         const int d = qed_pair<Count>(K, O, e, e + 3, u, xi, pe, W[p], x, ion_mix(ks ^ ion_mix((unsigned long long)ID[p])),
                                       Count ? 0 : first + OFF[p]);
         if (Count) { C[p] = d; return; }
+        XI1[p] = xi[0]; XI2[p] = xi[1]; XI3[p] = xi[2];
+        P0[p] = pe[0]; P1[p] = pe[1]; P2[p] = pe[2];
+    });
+}
+
+// decision 134: the birefringence phase of the photons when there are no pairs (pure phase, no random numbers)
+void biref_kernel(long n, const BwK K, const double* EB, const double* X, const double* UX, const double* UY, const double* UZ, double* XI1,
+                  double* XI2, double* XI3, double* P0, double* P1, double* P2, double xf) {
+    par_for(n, [=] HD(long p) {
+        if (X[p] >= xf) return;
+        const double* e = EB + 9 * p;
+        const double u[3] = {UX[p], UY[p], UZ[p]};
+        double xi[3] = {XI1[p], XI2[p], XI3[p]}, pe[3] = {P0[p], P1[p], P2[p]};
+        qed_biref_photon(K, e, e + 3, u, xi, pe);
         XI1[p] = xi[0]; XI2[p] = xi[1]; XI3[p] = xi[2];
         P0[p] = pe[0]; P1[p] = pe[1]; P2[p] = pe[2];
     });
@@ -408,6 +447,19 @@ void bw_step(Simulation& s, Qed& Q) {
     ph.resize(size_t(nk));
 }
 
+// decision 134: birefringence of the photon species without pairs
+void biref_step(Simulation& s, Qed& Q) {
+    Species& ph = s.species[size_t(Q.photon)];
+    const long n = long(ph.size());
+    if (n == 0) return;
+    ensure(Q.ebph, 9 * size_t(n) + 9);
+    gather_photons(s, ph, Q.ebph.data());
+    const int x0 = ph.slot("xi1"), p0 = ph.slot("pe0");
+    biref_kernel(n, Q.bk, Q.ebph.data(), ph.ptr<double>(Species::X), ph.ptr<double>(Species::UX), ph.ptr<double>(Species::UY),
+                 ph.ptr<double>(Species::UZ), ph.ptr<double>(x0), ph.ptr<double>(x0 + 1), ph.ptr<double>(x0 + 2), ph.ptr<double>(p0),
+                 ph.ptr<double>(p0 + 1), ph.ptr<double>(p0 + 2), s.dom.xfreeze);
+}
+
 class QedOp : public Operator {
 public:
     const char* name() const override { return "qed"; }
@@ -433,6 +485,7 @@ public:
             QedK K = Q.K;
             K.q = sp.q > 0 ? 1.0 : -1.0;
             K.spin = e.spin;
+            K.amm = e.amm;
             QedOut O;
             O.tot = e.tot.data(); O.hu = e.hu.data(); O.he = e.he.data();
             const bool prec = Q.c.precession || !Q.c.on;
@@ -459,6 +512,7 @@ public:
                               C, OFF, first);
         }
         if (Q.pair_e >= 0) bw_step(s, Q);           // Breit-Wheeler: the photons (also those of this step) decay
+        else if (Q.bk.bir) biref_step(s, Q);        // decision 134: without pairs, the birefringence phase alone
         const long every = Q.c.spectrum_every;
         if (every > 0 && (s.istep + 1) % every == 0) {      // after this step (collective)
             char b[64];
@@ -534,6 +588,12 @@ void qed_setup(Simulation& s) {
     QedK& K = Q->K;
     K.T = T.view_host();
     K.T.fy = Q->fy.data(); K.T.fc = Q->fc.data(); K.T.fb = Q->fb.data();   // device copies (a host pointer in a kernel: illegal address without HMM)
+    if (c.qed.on && (c.qed.amm || c.qed.birefringence)) {   // decision 134: the loop tables (built on first use, ~1 s of one core)
+        const QedLoopTables& L = qed_loop_tables();
+        Q->fa.upload(L.fa); Q->fg.upload(L.fg);
+        K.T.fa = Q->fa.data(); K.T.na = L.na; K.T.la0 = L.la0; K.T.dla = L.dla;
+        K.T.fg = Q->fg.data(); K.T.ng = L.ng; K.T.lg0 = L.lg0; K.T.dlg = L.dlg;
+    }
     K.hw = qed_hw(c.lambda0);
     K.c0f = QED_ALPHA / (std::sqrt(3.0) * M_PI * K.hw);
     K.dt = s.dom.dt();
@@ -558,6 +618,12 @@ void qed_setup(Simulation& s) {
         b.bins = K.bins; b.le0 = K.le0; b.dle = K.dle; b.bg = K.bg; b.bb = K.bb;
         Q->btot.resize(8); Q->bhx.resize(4 * size_t(K.bins)); Q->bhe.resize(2 * size_t(K.bins));
     }
+    if (c.qed.on && c.qed.birefringence && Q->photon >= 0) {   // decision 134 (with or without pairs)
+        BwK& b = Q->bk;
+        b.T = K.T; b.hw = K.hw; b.c0f = K.c0f; b.dt = K.dt;
+        b.bir = true;
+        b.bfac = QED_ALPHA / (2 * K.hw);
+    }
     s.split.assign(c.species.size(), 0);
     for (size_t i = 0; i < c.species.size(); ++i) {
         if (!qed_split(c, i)) continue;
@@ -566,7 +632,10 @@ void qed_setup(Simulation& s) {
         e.index = int(i);
         e.spin = c.species[i].spin.on;
         for (const std::string& n : c.qed.species) e.emit = e.emit || n == c.species[i].name;
+        bool listed = false;
+        for (const std::string& n : c.qed.species) listed = listed || n == c.species[i].name;
         e.emit = e.emit && K.model != 0;
+        e.amm = c.qed.on && c.qed.amm && listed && e.spin;   // decision 134: the leptons of qed.species (|q| = 1, m = 1)
         e.qm = c.species[i].q / c.species[i].m;
         e.anomaly = c.species[i].spin.anomaly;
         const Species& sp = s.species[i];

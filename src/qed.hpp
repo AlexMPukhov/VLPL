@@ -19,6 +19,15 @@
 //
 // T-BMT (anomaly a): dS/dt = (q/m) S x [ (a + 1/gamma) B - a gamma/(gamma + 1) (beta.B) beta - (a + 1/(gamma + 1)) beta x E ],
 // done as an exact rotation per step with E^n, B^n and u^n = (u^{n-1/2} + u^{n+1/2}) / 2.
+//
+// One-loop corrections in the crossed field (decision 134, docs/specs/qed.md): with Gi the Scorer function,
+//   anomalous_moment = field_dependent: a = a0 f(chi_e), f = a(chi_e) / (alpha / 2 pi),
+//     a(chi) = (alpha / chi) int_0^1 dl l Gi(z) / sqrt(z),  z = (l / (chi (1 - l)))^(2/3)
+//   (the real part of the lepton self-energy whose spin-dependent imaginary part is Gs: Ai -> Gi), chi_e from the fields and
+//   u^n of the T-BMT step;
+//   birefringence = true: the photon modes along e1 and e2 get the relative phase per step dt
+//     phi = alpha G(chi_gamma) dt / (2 hw omega),  G = Re (mu_2^2 - mu_1^2) / (alpha m^2) = 2 int_0^1 dx Gi'(z) / z,
+//     z = (chi x (1 - x))^(-2/3);  xi1 <- xi1 cos phi + xi2 sin phi,  xi2 <- xi2 cos phi - xi1 sin phi  (xi3 kept).
 #pragma once
 #include <cmath>
 #include <cstdio>
@@ -60,6 +69,10 @@ struct QedConfig {
     // them: they are added to `species` (pair_added says which). false: an explicit choice, warned at the start.
     bool pair_radiation = true;
     std::vector<std::string> pair_added;
+    // decision 134 (both off by default: published results unchanged): anomalous_moment = constant | field_dependent (a0 f(chi_e)
+    // for the species of qed.species with spin); birefringence: the real part of the photon polarization operator (photons)
+    bool amm = false;
+    bool birefringence = false;
     bool pairs() const { return !pair_e.empty(); }
 };
 
@@ -76,6 +89,14 @@ struct QedTab {
     const double* fb = nullptr;
     int nb = 0;
     double lb0 = 0, dlb = 1;
+    // one-loop corrections (decision 134; null unless used): ln f (f = a(chi_e) / (alpha / 2 pi)) at ln chi_e = la0 + k dla;
+    // g = G(chi_gamma) (1 + chi^2)^(2/3) / chi^2 (-1/(15 pi) at chi -> 0, 2 Gi'(0) B(5/3, 5/3) at chi -> inf) at ln chi = lg0 + k dlg
+    const double* fa = nullptr;
+    int na = 0;
+    double la0 = 0, dla = 1;
+    const double* fg = nullptr;
+    int ng = 0;
+    double lg0 = 0, dlg = 1;
 };
 
 // quadratic interpolation in a table of ln f at t = (x - x0) / dx (nearest-centred three points); outside: the end slope
@@ -114,6 +135,32 @@ HD inline bool qed_bw_integrals(const QedTab& T, double chi, double& T0, double&
     T3 = exp(qed_interp(T.fb + 1, 3, T.nb, t));
     Mb = exp(qed_interp(T.fb + 2, 3, T.nb, t));
     return true;
+}
+
+// Decision 134: f(chi_e) = a(chi_e) / (alpha / 2 pi). Below the table 1 - (1 - f_0) (chi / chi_0)^2 (1 - f < 1e-6 there), above it
+// the asymptote f ~ chi^(-2/3) joined to the last node.
+HD inline double qed_amm_factor(const QedTab& T, double chi) {
+    if (!(chi > 0)) return 1.0;
+    const double t = (log(chi) - T.la0) / T.dla;
+    if (t <= 0) { const double r = chi / exp(T.la0); return 1 - (1 - exp(T.fa[0])) * r * r; }
+    if (t >= T.na - 1) return exp(T.fa[T.na - 1] - (2.0 / 3.0) * (t - (T.na - 1)) * T.dla);
+    return exp(qed_interp(T.fa, 1, T.na, t));
+}
+// G(chi_gamma) of the birefringence phase (decision 134): below the table the Euler-Heisenberg limit -chi^2/(15 pi), above it
+// the asymptote G ~ chi^(2/3) joined to the last node; signed (G changes sign once, at chi = 11.459)
+HD inline double qed_biref_G(const QedTab& T, double chi) {
+    if (!(chi > 0)) return 0.0;
+    const double t = (log(chi) - T.lg0) / T.dlg;
+    if (t <= 0) return -chi * chi / (15 * M_PI);
+    const double s = cbrt(1 + chi * chi);
+    if (t >= T.ng - 1) return T.fg[T.ng - 1] * chi * chi / (s * s);   // g constant beyond: G = g chi^2 / (1 + chi^2)^(2/3) ~ g chi^(2/3)
+    return qed_interp(T.fg, 1, T.ng, t) * chi * chi / (s * s);
+}
+// the relative phase phi of the modes along e1, e2 rotates the Stokes vector about xi3 (decision 134)
+HD inline void qed_biref_rotate(double X[3], double phi) {
+    const double c = cos(phi), s = sin(phi), x1 = X[0], x2 = X[1];
+    X[0] = c * x1 + s * x2;
+    X[1] = c * x2 - s * x1;
 }
 
 // chi of a particle with momentum u (gamma g) in E, B: chi = gamma hw sqrt((E + beta x B)^2 - (E.beta)^2)
@@ -166,6 +213,7 @@ struct QedK {
     double dt = 0, pmax = 0.1, q = -1;         // step, substep_prob, charge sign
     int model = 1;                             // QedConfig::Model
     bool pure = false, flip = true, spin = false;
+    bool amm = false;                          // decision 134: a = a0 f(chi_e) in the T-BMT step of this species
     double ph_min = 0;                         // photon threshold (m c^2)
     bool photons = false;                      // a photon species: the photons above ph_min go into it
     bool unpol = false;                        // photon_polarization = false: the stored photons get xi = 0 (decision 126)
@@ -341,6 +389,8 @@ struct BwK {
     QedTab T;
     double hw = 0, c0f = 0, dt = 0, pmax = 0.1;
     bool pure = false, sel = true, spin_e = false, spin_p = false;
+    bool bir = false;                          // decision 134: the birefringence phase alpha G dt / (2 hw om) (bfac = alpha / (2 hw))
+    double bfac = 0;
     int bins = 0;                              // spectra: x in bins linear bins, eps_+ in log bins (le0, dle as the photons')
     double le0 = 0, dle = 1;
     double bg = 1, bb = 0;                     // boosted frame: the photon energy and the lepton spectra in the lab (decision 117)
@@ -364,20 +414,36 @@ HD inline void qed_stokes_rotate(const double n[3], const double pe[3], const do
     xi[2] = c2 * x3 + s2 * x1;
     xi[0] = -s2 * x3 + c2 * x1;
 }
+// Birefringence alone over the whole step (decision 134: below the pair threshold, or without pairs): xi into the local basis
+// (e1 along E + n x B), turned by phi = alpha G(chi) dt / (2 hw om); pe <- e1. No random numbers; nothing without a basis.
+HD inline void qed_biref_photon(const BwK& K, const double E[3], const double B[3], const double u[3], double xi[3], double pe[3]) {
+    const double om = sqrt(qed_dot(u, u));
+    if (!(om > 0)) return;
+    double n[3], e1[3], e2[3];
+    if (!qed_basis(E, B, u, om, 1.0, n, e1, e2)) return;
+    const double chi = qed_chi(E, B, u, om, K.hw);
+    qed_stokes_rotate(n, pe, e1, xi);
+    qed_biref_rotate(xi, K.bfac * qed_biref_G(K.T, chi) * K.dt / om);
+    pe[0] = e1[0]; pe[1] = e1[1]; pe[2] = e1[2];
+}
 // One photon over one step. xi, pe (its Stokes vector and basis axis) are updated in place unless Count; returns 1 if it decays
 // (the pair goes to index q of O.e, O.p unless Count).
 template <bool Count>
 HD inline int qed_pair(const BwK& K, const BwOut& O, const double E[3], const double B[3], const double u[3], double xi[3],
                        double pe[3], double w, const double x[3], unsigned long long key, long q) {
     const double om = sqrt(qed_dot(u, u));
-    if (!(om > 2)) return 0;
+    if (!(om > 2)) { if (!Count && K.bir) qed_biref_photon(K, E, B, u, xi, pe); return 0; }
     const double chi = qed_chi(E, B, u, om, K.hw);
     double T0, T3, Mb;
-    if (!(chi >= QED_BW_CHI_MIN) || !qed_bw_integrals(K.T, chi, T0, T3, Mb)) return 0;
+    if (!(chi >= QED_BW_CHI_MIN) || !qed_bw_integrals(K.T, chi, T0, T3, Mb)) {
+        if (!Count && K.bir) qed_biref_photon(K, E, B, u, xi, pe);
+        return 0;
+    }
     double n[3], e1[3], e2[3];
     if (!qed_basis(E, B, u, om, 1.0, n, e1, e2)) return 0;
     double X[3] = {xi[0], xi[1], xi[2]};
     qed_stokes_rotate(n, pe, e1, X);
+    const double phib = K.bir ? K.bfac * qed_biref_G(K.T, chi) / om : 0.0;   // the birefringence phase per unit time
     const double ef = exp(-8.0 / (3 * chi)), C = K.c0f / om * ef;      // the tables carry exp(+8/(3 chi))
     const double a1 = C * Mb * K.dt, a2 = C * (T0 + T3) * K.dt / K.pmax;
     const double am = a1 > a2 ? a1 : a2;
@@ -435,10 +501,15 @@ HD inline int qed_pair(const BwK& K, const BwOut& O, const double E[3], const do
                 const int be = int(floor((log(ee[c]) - K.le0) / K.dle));
                 if (be >= 0 && be < K.bins) { atomic_add(O.he + 2 * be, w); atomic_add(O.he + 2 * be + 1, w * ee[c]); }
             }
-        } else if (K.sel) {                                             // no decay: the selection (dichroism) of xi
-            const double a = C * h, pn0 = 1 - a * (T0 - T3 * X[2]);
-            const double p[3] = {X[0] * (1 - a * T0), X[1] * (1 - a * T0), X[2] * (1 - a * T0) + a * T3};
-            qed_select(K.pure, p, pn0, ion_uniform(kk + 4), X);
+        } else {
+            if (K.sel) {                                                // no decay: the selection (dichroism) of xi
+                const double a = C * h, pn0 = 1 - a * (T0 - T3 * X[2]);
+                const double p[3] = {X[0] * (1 - a * T0), X[1] * (1 - a * T0), X[2] * (1 - a * T0) + a * T3};
+                qed_select(K.pure, p, pn0, ion_uniform(kk + 4), X);
+            }
+            // birefringence over the sub-step (decision 134): commutes with the selection (both diagonal in (e1, e2); the
+            // rotation keeps xi3 and |(xi1, xi2)|), so the order does not matter; each sub-step adds its own h
+            if (K.bir) qed_biref_rotate(X, phib * h);
         }
     }
     if (!Count && !dec) {
@@ -503,3 +574,15 @@ const QedTables& qed_tables();                 // built once (host)
 void qed_bessel_exact(double y, double& k13, double& k23, double& ik13);
 double qed_hw(double lambda0);                 // hbar omega0 / (m c^2) for the wavelength lambda0 [m]
 constexpr double QED_ALPHA = 7.2973525693e-3;
+// Decision 134, host side (qed_tables.cpp): the Scorer and Airy functions by the integral along the ray t = s e^(i pi/6),
+// int_0^inf exp(i (z t + t^3/3)) dt = pi (Ai(z) + i Gi(z)) (and its z-derivative), z >= 0; the asymptotic series of Gi beyond z = 20
+void qed_scorer(double z, double& gi, double& dgi, double& ai, double& dai);
+double qed_amm_exact(double chi);              // a(chi) / (alpha / 2 pi) by quadrature
+double qed_biref_G_exact(double chi);          // G(chi) = 2 int_0^1 Gi'(z) / z dx by quadrature
+double qed_biref_ImG_exact(double chi);        // 2 int_0^1 Ai'(z) / z dx (= -(2 / (sqrt3 pi)) T3, the optical theorem)
+struct QedLoopTables {
+    std::vector<double> fa, fg;
+    double la0, dla, lg0, dlg;
+    int na, ng;
+};
+const QedLoopTables& qed_loop_tables();        // built on first use (only when a deck asks for them)

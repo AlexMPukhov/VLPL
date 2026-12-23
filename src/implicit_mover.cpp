@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
+#include "filter.hpp"
+#include "fixed_sum.hpp"
 #include "geometry.hpp"
 #include "rz.hpp"
 #include "sim.hpp"
@@ -130,16 +132,16 @@ HD inline void work_path(const cart3d::FieldViews& et, const double r0[3], const
         for (int a = 0; a < 3; ++a) a0[a] = a1[a];
     }
 }
-template <class G, int O>
+template <class G, int O, class Add>
 HD inline void deposit_path(const cart3d::FieldViews& f, const double r0[3], const double r1[3], const double ih[3], int n,
-                            const double coef[3]) {
+                            const double coef[3], const Add& add) {
     const int off[3] = {0, 0, 0};
     double a0[3] = {r0[0], r0[1], r0[2]};
     for (int k = 1; k <= n; ++k) {
         double a1[3];
         for (int a = 0; a < 3; ++a) a1[a] = k == n ? r1[a] : r0[a] + (r1[a] - r0[a]) * (double(k) / n);
-        if (G::grid_dims == 3) cart3d::esirkepov<RipCC, O>(f, a0, a1, ih, coef, off, cart3d::AddTo<true>{});
-        else cart2d::esirkepov<RipCC, O>(f, a0, a1, ih, coef, off, cart3d::AddTo<true>{});
+        if (G::grid_dims == 3) cart3d::esirkepov<RipCC, O>(f, a0, a1, ih, coef, off, add);
+        else cart2d::esirkepov<RipCC, O>(f, a0, a1, ih, coef, off, add);
         for (int a = 0; a < 3; ++a) a0[a] = a1[a];
     }
 }
@@ -179,10 +181,11 @@ HD inline void vbar(const double u0[3], const double u1[3], double vb[3]) {
     for (int a = 0; a < 3; ++a) vb[a] = (u0[a] + u1[a]) / g;
 }
 
-// mode 0: update u1 from Et along the current path, then deposit the new path into FD; mode 1: commit (x, u <- path, u1)
+// mode 0: update u1 from Et along the current path, then deposit the new path into FD (through the fixed-point adder:
+// the same sums in any thread order, decision 133); mode 1: commit (x, u <- path, u1)
 template <class G, int O>
 void pass_impl(Species& sp, const PassC c, const PV P, const cart3d::FieldViews ET, const cart3d::FieldViews FB,
-               const cart3d::FieldViews FD, int mode) {
+               const cart3d::FieldViews FD, const Fx128Add add, int mode) {
     par_for(long(sp.size()), [=] HD(long p) {
         const double r0[3] = {P.x[p] - c.lo[0], P.y[p] - c.lo[1], P.z[p] - c.lo[2]};
         const double u0[3] = {P.ux[p], P.uy[p], P.uz[p]};
@@ -217,7 +220,7 @@ void pass_impl(Species& sp, const PassC c, const PV P, const cart3d::FieldViews 
         if (mode == 0) {
             const double qw = c.qw0 * P.w[p] * (P.zs ? P.zs[p] : 1);
             const double coef[3] = {qw * c.ih[1] * c.ih[2], qw * c.ih[0] * c.ih[2], qw * c.ih[0] * c.ih[1]};
-            deposit_path<G, O>(FD, r0, r1, c.ih, c.nseg, coef);
+            deposit_path<G, O>(FD, r0, r1, c.ih, c.nseg, coef, add);
         } else {
             P.x[p] = xg[0]; P.y[p] = xg[1]; P.z[p] = xg[2];
             P.ux[p] = u1[0]; P.uy[p] = u1[1]; P.uz[p] = u1[2];
@@ -226,7 +229,7 @@ void pass_impl(Species& sp, const PassC c, const PV P, const cart3d::FieldViews 
 }
 
 template <class G, int O>
-void wp2_impl(const Species& sp, const Domain& d, const FV R) {
+void wp2_impl(const Species& sp, const Domain& d, const FV R, const Fx128Add add) {
     const double ih0 = 1.0 / d.h[0], ih1 = 1.0 / d.h[1], ih2 = 1.0 / d.h[2], iv = 1.0 / d.cell_volume();
     const double lo0 = d.lo(0), lo1 = d.lo(1), lo2 = d.lo(2), f = sp.q * sp.q / sp.m * iv;
     Species& s = const_cast<Species&>(sp);
@@ -238,7 +241,7 @@ void wp2_impl(const Species& sp, const Domain& d, const FV R) {
         const double ih[3] = {ih0, ih1, ih2};
         const double r[3] = {X[p] - lo0, Y[p] - lo1, Z[p] - lo2};
         const double g = sqrt(1.0 + UX[p] * UX[p] + UY[p] * UY[p] + UZ[p] * UZ[p]);
-        G::template deposit_rho<RipCC, O>(R, r, ih, f * W[p] * (ZS ? double(ZS[p]) * ZS[p] : 1.0) / g);
+        G::template deposit_rho<RipCC, O>(R, r, ih, f * W[p] * (ZS ? double(ZS[p]) * ZS[p] : 1.0) / g, add);
     });
 }
 
@@ -284,12 +287,36 @@ double dot(Comm& comm, long n, const double* a, const double* b) {
 }  // namespace
 
 struct ImplicitMover {
-    Field et[3], bb[3], jd[3], pw, pinv[3];
+    Field et[3], bb[3], jd[3], pw, pinv[3], fsc;  // fsc: scratch of the current filter (decision 137)
     Buf<double> x, f, jv, xp, fp;                 // iterate, residual, deposit (flat), previous iterate and residual
     std::vector<Buf<double>> dX, dF;              // Anderson differences
     std::vector<Buf<double>> u1;                  // per species: 3 n
+    FixedDeposit fj, fw;                          // the integer sums of jd and pw (decision 133)
     MoverStats stats;
 };
+
+// Bounds of the fixed-point deposits (decision 133): bj on the current, bw on wp2, from the particle count and the
+// largest weight of each mobile species (generous: 128 bits leave ~60 bits below a single contribution).
+static void deposit_bounds(Simulation& s, double D, int nseg, double& bj, double& bw) {
+    const Domain& d = s.dom;
+    const double ih[3] = {1.0 / d.h[0], 1.0 / d.h[1], 1.0 / d.h[2]};
+    const double cf = std::max({ih[1] * ih[2], ih[0] * ih[2], ih[0] * ih[1]}), ihm = std::max({ih[0], ih[1], ih[2]});
+    bj = bw = 0;
+    for (size_t i = 0; i < s.species.size(); ++i) {
+        if (!s.cfg.species[i].mobile) continue;
+        Species& sp = s.species[i];
+        const long n = long(sp.size());
+        if (n == 0) continue;
+        const double* W = sp.ptr<double>(Species::W);
+        const int* ZS = sp.zslot >= 0 ? sp.ptr<int>(sp.zslot) : nullptr;
+        const double m1 = par_max_abs(n, [=] HD(long p) { return W[p] * (ZS ? double(ZS[p]) : 1.0); });
+        const double m2 = par_max_abs(n, [=] HD(long p) { const double z = ZS ? double(ZS[p]) : 1.0; return W[p] * z * z; });
+        bj += double(n) * std::fabs(sp.q / D) * m1 * cf;
+        bw += double(n) * std::fabs(sp.q * sp.q / sp.m) / d.cell_volume() * m2;
+    }
+    bj *= 4.0 * nseg * (1.0 + D * ihm);
+    bw *= 2.0;
+}
 
 const MoverStats& implicit_mover_stats(const Simulation& s) {
     static MoverStats none;
@@ -308,20 +335,30 @@ void implicit_mover_step(Simulation& s) {
         auto M = std::make_shared<ImplicitMover>();
         for (int c = 0; c < 3; ++c) { M->et[c].resize(d); M->bb[c].resize(d); M->jd[c].resize(d); M->pinv[c].resize(d); }
         M->pw.resize(d);
+        M->fsc.resize(d);
         const size_t n3 = size_t(3 * d.owned());
         M->x.resize(n3); M->f.resize(n3); M->jv.resize(n3); M->xp.resize(n3); M->fp.resize(n3);
         s.mover = M;
     }
     ImplicitMover& M = *s.mover;
     const int m_and = s.cfg.mover_anderson;
+    // numerics.filter_passes (decision 137): the iterate is the filtered current T J_d that the field step sees, and the
+    // particles feel T^t Et (filter_binomial_adjoint), so their work is that of Et on T J_d and W + K stays conserved
+    const int npass = s.cfg.filter_passes;
     const long N3 = 3 * d.owned();
     const double D = d.dt();
     // the lumped cold response at x^n: P = 1 + D^2/4 wp2 at the current positions (Jx between charge nodes i-1, i; Jy, Jz
     // between j, j+1 and k, k+1)
-    M.pw.fill(0);
+    int nseg = 1;                                  // c dt / h_min cells at most per step: fixed segments (work_path)
+    for (int a = 0; a < (d.flat ? 2 : 3); ++a) nseg = std::max(nseg, int(std::ceil(D / d.h[a] - 1e-12)));
+    double bj, bw;
+    deposit_bounds(s, D, nseg, bj, bw);
+    Field* const Pw[1] = {&M.pw};
+    const Fx128Add aw = M.fw.begin(Pw, 1, bw);
     for (size_t i = 0; i < s.species.size(); ++i)
         if (s.cfg.species[i].mobile)
-            dispatch(d, s.cfg.order, [&](auto geo, auto o) { wp2_impl<decltype(geo), decltype(o)::value>(s.species[i], d, M.pw.view()); });
+            dispatch(d, s.cfg.order, [&](auto geo, auto o) { wp2_impl<decltype(geo), decltype(o)::value>(s.species[i], d, M.pw.view(), aw); });
+    M.fw.end(Pw, 1, false);
     comm.add_guards(d, {&M.pw});
     comm.exchange(d, {&M.pw});
     {
@@ -334,8 +371,6 @@ void implicit_mover_step(Simulation& s) {
         });
     }
     // per species the iterate u1, started at u^n
-    int nseg = 1;                                  // c dt / h_min cells at most per step: fixed segments (work_path)
-    for (int a = 0; a < (d.flat ? 2 : 3); ++a) nseg = std::max(nseg, int(std::ceil(D / d.h[a] - 1e-12)));
     M.u1.resize(s.species.size());
     std::vector<PV> pv(s.species.size());
     std::vector<PassC> pc(s.species.size());
@@ -367,13 +402,19 @@ void implicit_mover_step(Simulation& s) {
     double res = 0;
     for (;;) {
         irip_trial(F, d, comm, it == 0 ? s.hooks : none, s.t, M.et, M.bb);   // the hooks (laser, xflux) once per step
-        for (int c = 0; c < 3; ++c) M.jd[c].fill(0);
+        if (npass > 0) {
+            Field* const Et[3] = {&M.et[0], &M.et[1], &M.et[2]};
+            filter_binomial_adjoint(Et, M.fsc, d, comm, npass);
+        }
+        const Fx128Add aj = M.fj.begin(Jd, 3, bj);
         for (size_t i = 0; i < s.species.size(); ++i)
             if (s.cfg.species[i].mobile)
                 dispatch(d, s.cfg.order, [&](auto geo, auto o) {
-                    pass_impl<decltype(geo), decltype(o)::value>(s.species[i], pc[i], pv[i], ET, FB, FD, 0);
+                    pass_impl<decltype(geo), decltype(o)::value>(s.species[i], pc[i], pv[i], ET, FB, FD, aj, 0);
                 });
+        M.fj.end(Jd, 3, false);
         comm.add_guards(d, {&M.jd[0], &M.jd[1], &M.jd[2]});
+        if (npass > 0) filter_currents_binomial(Jd, M.fsc, d, comm, npass);
         pack(d, Fj, M.x.data());
         pack(d, Jd, M.jv.data());
         {
@@ -404,7 +445,7 @@ void implicit_mover_step(Simulation& s) {
     for (size_t i = 0; i < s.species.size(); ++i)
         if (s.cfg.species[i].mobile)
             dispatch(d, s.cfg.order, [&](auto geo, auto o) {
-                pass_impl<decltype(geo), decltype(o)::value>(s.species[i], pc[i], pv[i], ET, FB, FD, 1);
+                pass_impl<decltype(geo), decltype(o)::value>(s.species[i], pc[i], pv[i], ET, FB, FD, Fx128Add{}, 1);
             });
     MoverStats& st = M.stats;
     ++st.steps; st.iterations += it;

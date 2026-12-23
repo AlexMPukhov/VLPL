@@ -128,21 +128,6 @@ CellMap cell_map(Simulation& s, Collisions& C) {
     return M;
 }
 
-// ids of the particles that have none: a hash of (species, position) (the load position; as field ionization)
-void assign_ids(Species& sp, int index) {
-    long long* ID = sp.ptr<long long>(sp.slot("id"));
-    const double *X = sp.ptr<double>(Species::X), *Y = sp.ptr<double>(Species::Y), *Z = sp.ptr<double>(Species::Z);
-    const unsigned long long base = ion_mix(0x5eedULL + (unsigned long long)index);
-    par_for(long(sp.size()), [=] HD(long p) {
-        if (ID[p] != 0) return;
-        unsigned long long h = base, b;
-        double v = X[p]; memcpy(&b, &v, 8); h = ion_mix(h ^ b);
-        v = Y[p]; memcpy(&b, &v, 8); h = ion_mix(h ^ b);
-        v = Z[p]; memcpy(&b, &v, 8); h = ion_mix(h ^ b);
-        ID[p] = (long long)(h == 0 ? 1 : h);
-    });
-}
-
 // The cell lists of sp: particles sorted by cell, within a cell by the hash of (hk, id) (a random order that does not depend on
 // the storage order); cells c in [0, nc), the particles outside in the bucket nc.
 void build_list(Species& sp, const CellMap& M, unsigned long long hk, CollList& L, Buf<unsigned char>& tmp) {
@@ -468,6 +453,35 @@ public:
     }
 };
 }  // namespace
+
+// ids of the particles that have none: a hash of (species, position) (the load position; as field ionization)
+void assign_ids(Species& sp, int index) {
+    long long* ID = sp.ptr<long long>(sp.slot("id"));
+    const double *X = sp.ptr<double>(Species::X), *Y = sp.ptr<double>(Species::Y), *Z = sp.ptr<double>(Species::Z);
+    const unsigned long long base = ion_mix(0x5eedULL + (unsigned long long)index);
+    par_for(long(sp.size()), [=] HD(long p) {
+        if (ID[p] != 0) return;
+        unsigned long long h = base, b;
+        double v = X[p]; memcpy(&b, &v, 8); h = ion_mix(h ^ b);
+        v = Y[p]; memcpy(&b, &v, 8); h = ion_mix(h ^ b);
+        v = Z[p]; memcpy(&b, &v, 8); h = ion_mix(h ^ b);
+        ID[p] = (long long)(h == 0 ? 1 : h);
+    });
+}
+
+namespace {
+class IdsOp : public Operator {
+public:
+    const char* name() const override { return "ids"; }
+    Stage stage() const override { return Stage::Inject; }
+    void setup(Simulation& s) override { apply(s); }
+    void apply(Simulation& s) override {
+        for (size_t i = 0; i < s.species.size(); ++i)
+            if (s.species[i].slot("id") >= 0) assign_ids(s.species[i], int(i));
+    }
+};
+}  // namespace
+std::unique_ptr<Operator> make_ids_operator() { return std::make_unique<IdsOp>(); }
 
 std::vector<CollisionConfig> collisions_from_deck(const Deck& d, Config& c) {
     std::vector<CollisionConfig> v;

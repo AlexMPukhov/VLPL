@@ -21,8 +21,8 @@ namespace {
 const double KRE = 2 * M_PI * 2.8179403262e-15 / 0.8e-6;     // k0 r_e at lambda0 = 0.8 um
 const double UM = 0.8 / (2 * M_PI);                          // the code unit of length in um
 Config cdeck(const std::string& text) {
-    const char* path = "coll_tmp.deck";
-    if (FILE* f = std::fopen(path, "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+    const std::string path = tmp_deck("coll_tmp.deck");
+    if (FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
     Deck dk = Deck::read(path);
     return Config::from_deck(dk);
 }

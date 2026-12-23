@@ -125,7 +125,7 @@ Grid record_grid(hid_t rec, const std::string& name, double k0, std::vector<hsiz
         if (l != "z" && l != "r" && l != "x" && l != "y")
             throw std::runtime_error("plasma_state: mesh " + name + ": axis label " + l + " (z, r, x, y)");
         g.lab.push_back(l[0]);
-        std::vector<double> x(size_t(dims[k]));
+        std::vector<double> x(static_cast<size_t>(dims[k]));   // not x(size_t(dims[k])): nvcc parses that as a function declaration
         if (!gc[a].empty()) {                           // rectilinear: the absolute path of the coordinates of the points,
             h5::Id ds = h5::open_dataset(rec, gc[a]);   // relative to gridGlobalOffset (GEM-PIC-RZ docs/openpmd_rectilinear.md)
             if (h5::dims(ds) != std::vector<hsize_t>{hsize_t(x.size())})
@@ -202,10 +202,25 @@ void plasma_state_from_deck(const Deck& d, Config& c, double k0) {
         for (size_t i : ps) if (c.species[i].pstate == c.hybrid.pstate) ion = &c.species[i];
         if (!ion) throw std::runtime_error("hybrid.plasma_state = " + c.hybrid.pstate + ": no ion species with plasma_state = " + c.hybrid.pstate +
                                            " (it takes the plasma below the switch density)");
-        if (ni != 1)
-            throw std::runtime_error("hybrid.plasma_state: one ion species in the plasma state yet (the markers carry one ion kind)");
-        if (ion->ion.element != c.hybrid.element)
-            throw std::runtime_error("hybrid.element " + c.hybrid.element + ": species " + ion->name + " is " + ion->ion.element);
+        // decision 140: every ion species of the plasma state is one kind of markers (block hybrid or hybrid_ions <name>): the
+        // switch is on the sum over the species, so a species without its markers would lose its dense part
+        for (size_t i : ps) {
+            const SpeciesConfig& s = c.species[i];
+            if (s.pstate == "electrons") continue;
+            const HybridKindConfig* k = nullptr;
+            for (const HybridKindConfig& kk : c.hybrid.kinds) if (kk.pstate == s.pstate) k = &kk;
+            if (!k) throw std::runtime_error("plasma_state species " + s.name + " (" + s.pstate + "): no kind of hybrid markers takes its dense part "
+                                             "(hybrid_ions <name> { plasma_state = " + s.pstate + ", element = ... })");
+            if (s.ion.element != k->element)
+                throw std::runtime_error((k->name == "hybrid" ? std::string("hybrid") : "hybrid_ions " + k->name) + ".element " + k->element +
+                                         ": species " + s.name + " is " + s.ion.element);
+        }
+        for (const HybridKindConfig& kk : c.hybrid.kinds) {
+            bool found = false;
+            for (size_t i : ps) found = found || c.species[i].pstate == kk.pstate;
+            if (!found) throw std::runtime_error("hybrid kind " + kk.name + ": no ion species with plasma_state = " + kk.pstate);
+        }
+        (void)ni; (void)ion;
     }
 #ifdef RIP_HDF5
     // the records exist and share one grid (checked on every rank: the file is opened, only attributes read)
@@ -525,7 +540,12 @@ double ne_mean(const PlasmaStateData& D, const Stencil& S) {
     return ne;
 }
 bool hybrid_switch(const Config& c, const PlasmaStateData& D, const Stencil& S) {
-    return !c.hybrid.pstate.empty() && ne_mean(D, S) >= c.hybrid.switch_density;
+    if (c.hybrid.pstate.empty()) return false;
+    if (ne_mean(D, S) >= c.hybrid.switch_density) return true;
+    if (!(c.hybrid.switch_atoms > 0)) return false;
+    double ni = 0;                                     // hybrid.switch_atoms: dense matter whatever its charge state (Z = 0 too)
+    for (size_t s = 0; s < D.ions.size(); ++s) { const double n = at(D.dens[s], S); if (n > 0) ni += n; }
+    return ni >= c.hybrid.switch_atoms;
 }
 
 }  // namespace
@@ -539,8 +559,14 @@ bool plasma_state_hybrid_point(Simulation& sim, const double* p, HybridPoint& o)
     M.file_point(p, q);
     Stencil S;
     if (!stencil(D, q, S) || !hybrid_switch(c, D, S)) return false;
-    o.ni = std::max(0.0, at(D.dens[0], S));            // one ion species (checked in plasma_state_from_deck)
-    o.z = std::min(std::max(at(D.zbar[0], S), 0.0), double(D.zmax[0]));
+    size_t s = 0;                                      // the file species of the kind asked for (decision 140)
+    if (!c.hybrid.kinds.empty()) {
+        const std::string& nm = c.hybrid.kinds.at(size_t(o.kind)).pstate;
+        while (s < D.fname.size() && D.fname[s] != nm) ++s;
+        if (s == D.fname.size()) throw std::runtime_error("hybrid: no ion species " + nm + " in the plasma state");
+    }
+    o.ni = std::max(0.0, at(D.dens[s], S));
+    o.z = std::min(std::max(at(D.zbar[s], S), 0.0), double(D.zmax[s]));
     o.te = std::max(0.0, at(D.te, S));
     o.ti = std::max(0.0, at(D.ti, S));
     for (int a = 0; a < 3; ++a) o.v[a] = at(D.v[a], S);

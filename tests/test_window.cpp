@@ -22,8 +22,9 @@ static void window_vacuum(Comm& comm) {
     double w0 = 0, wmin = 1e300, wmax = 0;
     while (!sim.finished()) {
         sim.step();
-        if (sim.dom.wx == 1) { ez0 = sim.fields->ez.host(); by0 = sim.fields->by.host(); w0 = sim.fields->energy(); }
-        if (sim.dom.wx >= 1) { wmin = std::min(wmin, sim.fields->energy()); wmax = std::max(wmax, sim.fields->energy()); }
+        const double w = sum_ranks(comm, sim.fields->energy());   // every rank: a collective in the loop
+        if (sim.dom.wx == 1) { ez0 = sim.fields->ez.host(); by0 = sim.fields->by.host(); w0 = w; }
+        if (sim.dom.wx >= 1) { wmin = std::min(wmin, w); wmax = std::max(wmax, w); }
     }
     const std::vector<double> ez1 = sim.fields->ez.host(), by1 = sim.fields->by.host();
     double e = 0, a = 0;
@@ -31,6 +32,7 @@ static void window_vacuum(Comm& comm) {
         e = std::max(e, std::max(std::abs(ez1[q] - ez0[q]), std::abs(by1[q] - by0[q])));
         a = std::max(a, std::abs(ez0[q]));
     }
+    e = max_ranks(comm, e); a = max_ranks(comm, a);                 // the pulse lies on one rank
     const long shifts = sim.dom.wx;
     check("window, vacuum: plane pulse frozen in the window", shifts > 100 && a > 0.5 && e < 1e-13 &&
               (wmax - wmin) < 1e-12 * w0,
@@ -67,11 +69,11 @@ static void window_wake(Comm& comm) {
             c.check();
             Simulation sim(c, comm);
             sim.init();
-            const double np0 = double(sim.species[1].size());
+            const double np0 = sum_ranks(comm, double(sim.species[1].size()));
             double g = 0;
             while (!sim.finished()) { sim.step(); g = std::max(g, sim.gauss_drift()); }
             const double column = double(c.N[1]) * c.N[2] * 2;
-            const double dnp = double(sim.species[1].size()) - np0;
+            const double dnp = sum_ranks(comm, double(sim.species[1].size())) - np0;   // in at the right rank, out at the left
             const std::string tag = std::string("window, wake, shape ") + std::to_string(order) +
                                     (dep == Config::Deposit::Tiled ? ", tiled" : ", global");
             check(tag + ": Gauss law, ion count", sim.dom.wx > 40 && g < 1e-12 && dnp == column,
@@ -121,8 +123,10 @@ static void window_slab(Comm& comm) {
         const auto x = sim.species[0].get(Species::X);
         double xmin = 1e300;
         for (double q : x) xmin = std::min(xmin, q);
+        xmin = min_ranks(comm, xmin);                            // the slab may lie on one rank only
+        const double nx_all = sum_ranks(comm, double(x.size()));
         check(std::string("window, slab enters at v = ") + (v == 1 ? "1" : "0.5") + ": exact count, shifts",
-              ok && worst == 0 && !x.empty() && xmin >= x0 && g < 1e-12,
+              ok && worst == 0 && nx_all > 0 && xmin >= x0 && g < 1e-12,
               fmt("%.0f shifts, count mismatch %.0f", double(sim.dom.wx), double(worst)) + fmt(", max|dGauss| %.1e", g));
     }
 }
@@ -156,7 +160,7 @@ static void window_hot(Comm& comm) {
         double g = 0;
         while (!sim.finished()) { sim.step(); g = std::max(g, sim.gauss_drift()); }
         check(std::string("window, hot plasma, ") + (laser ? "laser wake, plasma ahead" : "box filled, start 0") +
-                  ": Gauss law", sim.dom.wx > 60 && sim.species[0].size() > 0 && g < 1e-12,
+                  ": Gauss law", sim.dom.wx > 60 && sum_ranks(comm, double(sim.species[0].size())) > 0 && g < 1e-12,
               fmt("max|dGauss| %.1e, %.0f shifts", g, double(sim.dom.wx)));
     }
 }
@@ -319,7 +323,7 @@ static void window_cold_load(Comm& comm) {
                             for (int q = 0; q < Species::NC; ++q) want[q].push_back(v[q]);
                         }
     const Species& s = sim.species[0];
-    bool ok = s.size() == want[0].size() && s.size() > 100;
+    bool ok = s.size() == want[0].size() && sum_ranks(comm, double(s.size())) > 100;   // the rank loads its own cells
     double ex = 0, ew = 0;                                  // positions, momenta exact; weights: device sin
     for (int q = 0; ok && q < Species::NC; ++q) {
         const std::vector<double> got = s.get(q);

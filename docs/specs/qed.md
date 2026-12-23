@@ -215,6 +215,73 @@ run at gamma 2 (lambda/20), 0.7 - 3.9 at gamma 5 (lambda/80). Energy at the lab 
 P>1 = 0 in all runs. gamma 2 agrees with the lab run on its grid within ~2.5 sigma; gamma 5 approaches it with the lab cell;
 the lambda/20 deficit is the laser near the antenna (above), not QED.
 
+## One-loop corrections: anomalous moment a(chi_e) and vacuum birefringence (decision 134)
+The emission and pair rates are the absorptive (imaginary) parts of two one-loop forward amplitudes in the field: the lepton
+self-energy and the photon polarization operator. Their real parts act between events. Both are optional and off by default
+(published results unchanged; defaults accepted by Alexander on 2026-12-06, decision 134).
+
+Anomalous moment (`qed.anomalous_moment = field_dependent`). In the crossed field the spin-dependent part of the lepton
+self-energy is -(alpha m^2 / (2 E)) int_0^1 dl l f(z) / sqrt(z) n.sigma with f = Ai - i Gi and z = (l / (chi_e (1 - l)))^(2/3)
+(Ritus 1972; Baier, Katkov, Strakhovenko 1972). Its Ai part is the spin asymmetry of the emission rate that the code already uses,
+C0 Gs = (alpha / (hw gamma)) int l Ai(z) / sqrt(z) dl (with K13(2/3 z^(3/2)) = sqrt3 pi Ai(z) / sqrt(z); Gs = int u K13 du). The
+Gi part is a precession about the same axis with |Omega| = (alpha / (hw gamma)) int l Gi(z) / sqrt(z) dl. The anomalous term of
+T-BMT for an ultrarelativistic lepton is a chi_e / (hw gamma), so
+    a(chi_e) = (alpha / chi_e) int_0^1 dl l Gi(z) / sqrt(z),
+which tends to Schwinger's alpha / 2 pi for chi_e -> 0 (Gi(z) -> 1/(pi z)): an independent check of the normalization. At large
+chi_e (Gi(0) = 1/(3^(7/6) Gamma(2/3)), int u^(2/3) / (1 + u)^3 du = B(5/3, 4/3) = 2 pi / (9 sqrt3)) it tends to
+a -> 2 pi alpha / (3^(11/3) Gamma(2/3)) chi_e^(-2/3), that is a / (alpha / 2 pi) -> 0.5191 chi_e^(-2/3). Values (mpmath, scorergi;
+the code's quadrature agrees to 1e-9, Q13):
+
+| chi_e | 1e-3 | 0.01 | 0.1 | 1 | 10 | 100 | 1e3 | 1e4 |
+|---|---|---|---|---|---|---|---|---|
+| a / (alpha / 2 pi) | 0.99994 | 0.99680 | 0.91443 | 0.48719 | 0.12438 | 0.025295 | 0.0052602 | 0.0011218 |
+
+The T-BMT step uses a = a0 f(chi_e), f = a(chi_e) / (alpha / 2 pi), a0 the species' `spin_anomaly` (so a0 = 0 still gives g = 2),
+with chi_e from the same E^n, B^n and u^n as Omega. It applies to the species of qed.species with spin (the leptons; the pair
+species when they are added, decision 128), with or without emission (model = none: T-BMT alone). It is of the same order in
+alpha as the spin-dependent emission rate and should be used whenever that is on (spin_flip with model = monte_carlo).
+Table: ln f on 601 points in ln chi_e (1e-4 .. 1e6, quadratic interpolation, 1e-7 between the nodes); below, 1 - (1 - f_0)
+(chi / 1e-4)^2 (1 - f < 2e-6 there); above, f_last (chi_last / chi)^(2/3).
+
+Vacuum birefringence (`qed.birefringence = true`). For a photon the two linear modes along e1 (the direction of E + n x B, the
+"E" mode) and e2 = n x e1 (the "B" mode) are the eigenmodes of the polarization operator in the crossed field, with eigenvalues
+mu_1^2, mu_2^2 (omega^2 = k^2 + mu^2). Their imaginary parts are the polarized pair rates (the optical theorem; the code's T0 -+ T3
+and the dichroism `pair_selection`); their real parts give the modes the phases -Re mu^2 dt / (2 omega). The relative phase
+over a step,
+    phi = alpha G(chi_gamma) dt / (2 hw omega),   G = Re (mu_2^2 - mu_1^2) / (alpha m^2) = 2 int_0^1 dx Gi'(z) / z,
+    z = (chi_gamma x (1 - x))^(-2/3)
+(Narozhny 1969; Ritus 1985; King and Elkina 2016; Bragin et al. 2017; the same Ai -> Gi correspondence: Im (mu_2^2 - mu_1^2) /
+(alpha m^2) = 2 int Ai'(z)/z dx = -(2 / (sqrt3 pi)) T3, Q15), rotates the Stokes vector about xi3: with xi2 the photon helicity
+(xi2 = 2 Im(a1* a2) for the field a1 e1 + a2 e2 with exp(-i omega t)) and a2 / a1 -> a2 / a1 exp(-i phi),
+    xi1 <- xi1 cos phi + xi2 sin phi,   xi2 <- xi2 cos phi - xi1 sin phi,   xi3 unchanged.
+A photon polarized along e1 or e2 stays so; a 45 deg photon (xi1 = 1) becomes elliptic. Limits: weak field G -> -chi^2/(15 pi),
+the Euler-Heisenberg value (Adler 1971: n - 1 = (alpha / (90 pi)) (7, 4) (B / B_c)^2 for the modes with the wave field along /
+across B, mu^2 = -2 (n - 1) omega^2 gives the difference (14 - 8) chi^2 / (90 pi)); strong field G -> 2 Gi'(0) B(5/3, 5/3)
+chi^(2/3) = 0.08767 chi^(2/3); G changes sign once, at chi_gamma = 11.4592. G is checked against mpmath, the optical theorem
+(against an independent quadrature of T3) and the Kramers-Kronig relation in the photon energy (chi ~ omega at fixed field),
+-G(c)/c^2 = (2/pi) P int_0^inf x Im h(x) / (x^2 - c^2) dx with Im h = (2 / (sqrt3 pi)) T3(x) / x^2, rebuilt from the code's pair
+table alone (Q15). Values (mpmath):
+
+| chi_gamma | 1e-3 | 0.1 | 1 | 5 | 11 | 12 | 100 | 1e4 | 1e6 |
+|---|---|---|---|---|---|---|---|---|---|
+| G | -2.1221e-8 | -2.1303e-4 | -0.023899 | -0.081621 | -0.0074370 | +0.0088843 | 1.3015 | 40.057 | 876.04 |
+
+Implementation (stage Qed, after the emission, src/qed.hpp qed_pair / qed_biref_photon): with pairs, each sub-step of a photon
+that does not decay applies the selection (dichroism) and the rotation by phi over that sub-step (they commute: both diagonal
+in (e1, e2), and the rotation keeps xi3 and |(xi1, xi2)|); a photon that decays carries the phase up to its sub-step. Below the
+pair threshold (om <= 2, chi < 0.01) and without pairs (`biref_step`), the whole step's rotation alone: no random numbers, the
+photon's energy and direction unchanged, the grid never sees it. A photon without a basis (no transverse field) keeps xi.
+Table: g = G (1 + chi^2)^(2/3) / chi^2 on 801 points in ln chi (1e-4 .. 1e8; g runs from -1/(15 pi) to 0.08767; quadratic
+interpolation, signed, 5e-6 between the nodes); below, -chi^2/(15 pi); above, g held. Boosted frame: chi_gamma is invariant and
+dt / omega along the photon path is too (both scale with gamma (1 - beta n_x)), so phi is the lab phase (Q16c); the axis e1 goes
+over covariantly (decision 117). The loop tables (Scorer function by the integral along the ray t = s e^(i pi/6), Gauss-Legendre,
+the asymptotic series beyond z = 20) are built only when a deck asks for them (about 1 s of one core).
+
+Relation to the EPOCH spin preprint (Chen, Gorlova, Ridgers, arXiv:2612.03815, Eqs. 6, 36, E11, E12): the same a(chi_e) (their
+0.487 alpha / 2 pi at chi = 1; here 0.48719) and the same G (their sign change at 11.46, weak-field -chi^2/(15 pi), strong-field
+0.0877 chi^(2/3)); their Stokes basis is (E^, B^ = E^ x n^ = -e2) with xi1 the E/B linear component, so their (xi1, xi3) are this
+code's (xi3, -xi1) and their Eq. 36 is the rotation above. Derived and tabulated independently (mpmath, this code's quadrature).
+
 ## Deck interface
 ```
 species e  { ... spin = 0 0 1          # initial S (particle axes; |S| <= 1); spin_anomaly = 1.15965218e-3 }
@@ -235,6 +302,10 @@ qed {
   pair_selection = true                 # the photon Stokes vector changes without a decay (dichroism)
   pair_radiation = true                 # the pair species radiate even if `species` does not list them (added; decision 128);
                                         # false: they do not (summary and a warning at the start; rejected if species lists them)
+  anomalous_moment = constant           # constant (spin_anomaly) | field_dependent: a0 a(chi_e)/(alpha/2pi) for the species
+                                        # of `species` with spin (decision 134; needs spin_precession)
+  birefringence = false                 # true: the vacuum birefringence phase of the photons (needs photons and
+                                        # photon_polarization = true; with or without pairs; decision 134)
 }
 ```
 Outputs: dir/qed.txt at the cadence of diag.txt (per species: weight, <S>, <|S|>, <chi>, chi_max, emitted number and energy,
@@ -262,6 +333,21 @@ a restart (spins, photons and ids are in the checkpoint).
   tests/mpi.sh "QED in the boosted frame": the small-box cascade at gamma 2 (iRIP, antenna) on 1 vs 8 ranks (energies 3.8e-13,
   qed.txt 1.7e-11, the lab snapshot of the fields and of the four species with spin, Stokes and polarization columns: column
   sums 7.3e-14); restarted from a checkpoint on 8 ranks (11 of 11 lab files identical) and on 3 ranks (9.8e-14).
+
+- Decision 134 (Q12 - Q17): Q12 the Scorer and Airy functions (closed forms at 0, Ai from K_nu, Gi = Bi - Hi, the asymptotic
+  series, the ODEs); Q13 a(chi_e) against mpmath, the Schwinger limit and the chi^(-2/3) asymptote; Q14 the precession in a
+  constant B at chi_e = 1 (gamma 1000, Cart3D and RZ): the S - u angle grows at a0 0.48719 B; Q15 G(chi_gamma) against mpmath,
+  Euler-Heisenberg, the strong-field asymptote, the zero 11.4592, the optical theorem and Kramers-Kronig from the pair table;
+  Q16 (a) a 45 deg photon through a counter-propagating plane-wave pulse (peak chi 20 without pairs, 2 with pairs) against the
+  path integral, (b) the pipeline in a constant B (Cart3D, RZ, with and without pairs), (c) the boosted frame; Q17 deck checks.
+  Numbers: Q12 Gi against the closed forms at 0 (2e-16), Gi = Bi - Hi 3e-12, the asymptotic series 2e-10, the ODEs 2e-10, Ai
+  against K_1/3 2e-12; Q13 a(chi_e) quadrature vs mpmath 4e-12, table 4e-12 at the nodes and 9e-8 between, 1 - f(1e-4) 9e-7,
+  asymptote -> 1.5e-4 at chi 1e6; Q14 the S - u angle at chi_e = 1 2e-13 rad of 2.1946 rad (constant a would give 4.5046), Cart3D
+  and RZ; Q15 G quadrature vs mpmath 2e-12, table 5e-6, Euler-Heisenberg 4e-7 at chi 1e-3, strong field -3e-5 at 1e8, zero
+  11.459166 (mpmath 11.459155), optical theorem 1e-14, Kramers-Kronig 4e-10, 1e-9, 1.5e-8, 3e-8 at chi 0, 1, 5, 30; Q16a step sum
+  7e-16 (no pairs, peak chi 20, Phi -0.3105 rad) and 1e-16 (with pairs, 30 of 40 survive), path integral 8.7e-7 at dt = 2 pi /
+  512; Q16b pipeline vs mpmath G 1.3e-6 / 1.2e-6 rad (Cart3D and RZ, without / with pairs); Q16c boosted frame 5e-16;
+  tests/mpi.sh: the cascade with both keys on 1 vs 8 ranks, qed.txt to 4.4e-17, energies 9.3e-13.
 
 ## Tests of the pairs (tests/test_pairs.cpp; Bessel functions by qed_bessel_exact, quadrature here, Erber in closed form)
 - P1 T0, T3 vs quadrature (chi_gamma 0.05 .. 1000); Erber's limits with the expected corrections (~ chi, ~ chi^(-2/3)); the
@@ -318,3 +404,8 @@ Gauss residual <= 1.1e-12 in all runs. So:
   polarization-resolved rates (compared above, 2026-11-11): D. Seipt, B. King, Phys. Rev. A 102, 052805 (2020),
   arXiv:2007.11837; Y.-Y. Chen, K. Z. Hatsagortsyan, C. H. Keitel, R. Shaisultanov, Phys. Rev. D 105, 116013 (2022),
   arXiv:2201.10863.
+- One-loop corrections (decision 134): V. I. Ritus, Ann. Phys. 69, 555 (1972) and J. Sov. Laser Res. 6, 497 (1985); V. N. Baier,
+  V. M. Katkov, V. M. Strakhovenko, Sov. J. Nucl. Phys. 14, 572 (1972) (the mass operator, a(chi)); N. B. Narozhny, Sov. Phys.
+  JETP 28, 371 (1969) (the polarization operator); S. L. Adler, Ann. Phys. 67, 599 (1971) (Euler-Heisenberg indices); B. King,
+  N. Elkina, Phys. Rev. A 94, 062102 (2016); S. Bragin, S. Meuren, C. H. Keitel, A. Di Piazza, Phys. Rev. Lett. 119, 250403
+  (2017); compared with: M. Chen, D. Gorlova, C. P. Ridgers, arXiv:2612.03815 (2026), spin and polarization in EPOCH.

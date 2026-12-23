@@ -189,7 +189,7 @@ void rz_grid_reflection(Comm& comm) {
 
 // The laser deck of R16 on the given radial grid; returns the field energy and the largest Gauss change
 double laser_energy(Comm& comm, const std::string& grid, double& gauss) {
-    const char* path = "rz_test_grid_tmp.deck";
+    const std::string path = tmp_deck("rz_test_grid_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n modes = 2\n lambda0 = 0.8 um\n nz = 128\n dz = 0.1 um\n" << grid
@@ -198,7 +198,7 @@ double laser_energy(Comm& comm, const std::string& grid, double& gauss) {
              "output {\n dir = rz_test_grid_out\n}\n";
     }
     Config c = Config::from_deck(Deck::read(path));
-    if (comm.rank == 0) std::remove(path);
+    std::remove(path.c_str());
     Simulation sim(c, comm);
     sim.init();
     gauss = 0;
@@ -228,13 +228,13 @@ void rz_grid_laser(Comm& comm) {
 
 // The Config of a deck: the lines of the grid block (after geometry and lambda0) and the other blocks.
 Config grid_deck(const std::string& grid, const std::string& rest) {
-    const char* path = "rz_test_grid_tmp.deck";
+    const std::string path = tmp_deck("rz_test_grid_tmp.deck");
     {
         std::ofstream f(path);
         f << "grid {\n geometry = rz\n lambda0 = 0.8 um\n" << grid << "}\n" << rest << "output {\n dir = rz_test_grid_out\n}\n";
     }
     Config c = Config::from_deck(Deck::read(path));
-    std::remove(path);                             // one rank (test_rz_grid)
+    std::remove(path.c_str());                             // one rank (test_rz_grid)
     return c;
 }
 
@@ -269,14 +269,16 @@ void rz_grid_plasma(Comm& comm) {
     }
 }
 
-// R18. Loading on the stretched grid: rho = q n of a uniform column (shape 1) at every node inside it, the
-//      axis node and the stretch (8 % per cell) included: the Ruyten weights with the Gauss-point loading
-//      (decision 53) are exact on any grid.
+// R18. Loading on the stretched grid: rho = q n of a uniform column at every node inside it that the column's edge and the
+//      wall do not reach, the axis node and the stretch (8 % per cell) included: the Ruyten weights with the Gauss-point loading
+//      (decision 53) are exact on any grid with shape 1; shape 2 to the quadrature across the kinks of its spline.
 void rz_grid_loading(Comm& comm) {
     const std::string grid = " modes = 1\n nz = 4\n nr = 24\n dz = 0.05 um\n dr = 0.025 um\n r_uniform = 0.2 um\n"
                              " stretch = 1.08\n dr_max = 0.1 um\n t_end = 1 fs\n";
     // the loading alone: no transverse shape (decision 79 smooths rho as it smooths the current)
-    const std::string rest = "numerics {\n solver = irip\n rz_transverse_shape = none\n}\nspecies e {\n charge = -1\n mass = 1\n density = 0.01\n"
+    for (int shape = 1; shape <= 2; ++shape) {
+    const std::string rest = "numerics {\n solver = irip\n rz_transverse_shape = none\n shape = " + std::to_string(shape) +
+                             "\n}\nspecies e {\n charge = -1\n mass = 1\n density = 0.01\n"
                              " rmax = 1.2 um\n ppc_r = 4\n ppc_theta = 4\n}\n";
     Simulation sim(grid_deck(grid, rest), comm);
     sim.init();
@@ -286,13 +288,15 @@ void rz_grid_loading(Comm& comm) {
     const RadialGrid& g = sim.rz->grid();
     const double rmax = 1.2e-6 * 2 * M_PI / 0.8e-6;
     double eu = 0, es = 0;
-    for (int j = 0; j < sim.dom.n[1] && g.r[size_t(j + 1)] < rmax; ++j)          // the axis node included
+    for (int j = 0; j + shape <= g.nr && g.r[size_t(j + shape)] < rmax; ++j)      // the axis node included, not the nodes at the wall
         for (int i = 0; i < sim.dom.n[0]; ++i) {
             const double e = std::abs(h[rho.idx(i, j, 0)] / -0.01 - 1);
             (j < g.ju ? eu : es) = std::max(j < g.ju ? eu : es, e);
         }
-    check("rz stretched grid: loading rho = q n on every node, the axis and the stretch (Ruyten weights)",
-          eu < 1e-12 && es < 1e-12, fmt("uniform part %.1e", eu) + fmt(", stretched part %.1e", es));
+    const double tol = shape == 1 ? 1e-12 : 1e-2;
+    check("rz stretched grid: loading rho = q n on every node, the axis and the stretch (Ruyten weights), shape " + std::to_string(shape),
+          eu < tol && es < tol, fmt("uniform part %.1e", eu) + fmt(", stretched part %.1e", es));
+    }
 }
 
 // R19. A laser wake (a0 = 1.5, waist 1.5 um, n = 0.01 n_c) on the stretched grid (0.025 um up to 0.5 um, 5 %
@@ -453,7 +457,7 @@ void rz_filter(Comm& comm) {
     double lerr = 0;
     for (int fp = 0; fp < 2; ++fp) {
         const std::string grid = " modes = 1\n nz = 8\n nr = 24\n dz = 0.05 um\n dr = 0.025 um\n t_end = 1 fs\n";
-        const std::string rest = std::string("numerics {\n solver = irip\n rz_transverse_shape = none\n filter_passes = ") + (fp ? "2" : "0") +
+        const std::string rest = std::string("numerics {\n solver = irip\n shape = 1\n rz_transverse_shape = none\n filter_passes = ") + (fp ? "2" : "0") +
             "\n}\nspecies e {\n charge = -1\n mass = 1\n density = 0.01\n ppc_r = 2\n ppc_theta = 4\n}\n";
         Simulation sim(grid_deck(grid, rest), comm);
         sim.init();

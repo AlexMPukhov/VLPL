@@ -332,10 +332,10 @@ static void lasy_rz_propagation(Comm&) {
 }
 
 namespace {
-Config lasy_deck(const std::string& text, Comm& comm) {     // rank 0 writes, the others read after it (MPI)
-    if (comm.rank == 0) { std::ofstream f("lasy_test_tmp.deck"); f << text; }
+Config lasy_deck(const std::string& text, Comm& comm) {     // one deck per rank (tmp_deck)
+    { std::ofstream f(tmp_deck("lasy_test_tmp.deck")); f << text; }
     comm.barrier();
-    Config c = Config::from_deck(Deck::read("lasy_test_tmp.deck"));
+    Config c = Config::from_deck(Deck::read(tmp_deck("lasy_test_tmp.deck")));
     comm.barrier();                                           // nobody rewrites the file before all have read it
     return c;
 }

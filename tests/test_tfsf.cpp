@@ -56,7 +56,7 @@ Leak leakage(Simulation& sim) {
 //     the periodic y box); before, the beam formula lacked the longitudinal field of the focusing, and its div E, div B left
 //     a static Ex, Bx of 7e-2 (0.2-0.3 at 30 deg).
 static void tfsf_vacuum(Comm& comm) {
-    const char* path = "tfsf_test_tmp.deck";
+    const std::string path = tmp_deck("tfsf_test_tmp.deck");
     { std::ofstream f(path); f << kVac; }
     for (const char* lay : {"periodic", "pml"})
     for (const char* sv : {"rip_cc", "irip", "irip o5"})
@@ -118,7 +118,7 @@ static void tfsf_vacuum(Comm& comm) {
 //     incident grid.)
 void test_x_absorber(Comm& comm) {
     if (comm.size > 1) return;                           // the reference box has another decomposition
-    const char* path = "tfsf_test_xabs.deck";
+    const std::string path = tmp_deck("tfsf_test_xabs.deck");
     {
         std::ofstream f(path);
         f << "grid {\n lambda0 = 0.8 um\n nx = 400\n ny = 96\n nz = 4\n dx = 0.05 um\n dy = 0.1 um\n dz = 0.4 um\n"
@@ -220,7 +220,7 @@ static double max_left(Simulation& sim, double& peak) {
 }
 
 void test_tfsf_modes(Comm& comm) {
-    const char* path = "tfsf_test_tmp.deck";
+    const std::string path = tmp_deck("tfsf_test_tmp.deck");
     { std::ofstream f(path); f << kVac; }
     struct Case { const char* sv; const char* pol; const char* ang; bool round; };
     const Case cases[] = {{"rip_cc", "y", "0 deg", false}, {"rip_cc", "y", "30 deg", false}, {"rip_cc", "z", "30 deg", false},

@@ -8,6 +8,7 @@
 #include "comm.hpp"
 #include "grid.hpp"
 #include "portable.hpp"
+#include "ysplit.hpp"
 
 namespace xlines {
 
@@ -130,34 +131,53 @@ inline void transform_z(double* w, double* t, int nx, int ny, int nz, const doub
 struct LineCoef { double b, s, b0, bn; bool cyc; };
 
 // Spectrum and scratch of the line solves: w (complex, nx per mode, mode M = qy + ny qz), t (transform scratch), g, z
-// (Thomas and the cyclic correction), the twiddles, and for x split over ranks yw, ex, ga, red (partition method).
+// (Thomas and the cyclic correction), the twiddles, and for x split over ranks yw, ex, ga, red (partition method). ys: the
+// layouts of the spectrum with ranks along y or z (src/ysplit.hpp, decision 144).
 struct LineWork {
     Buf<double> w, t, g, z;
     Buf<double> twy, twz;
     Buf<double> yw, ex, ga, red;
     std::vector<double> exh, gah;
-    void resize(const Domain& d) {
-        const size_t n = size_t(d.owned());
+    YSplit ys;
+    // the local planes (ranks along x only; RZ: n = {nz, nr, modes})
+    void resize(const Domain& d) { alloc(d.owned(), d.n[1], d.n[2]); }
+    // with the layouts of ranks along y, z (collective: the blocks of the x slab); twiddles of the global lines
+    void setup(const Domain& d, Comm& comm) {
+        ys.setup(d, comm);
+        alloc(std::max(d.owned(), ys.cap), d.N[1], d.N[2]);
+    }
+private:
+    void alloc(long cnt, int ny, int nz) {
+        const size_t n = size_t(cnt);
         w.resize(2 * n); t.resize(2 * n); g.resize(n); z.resize(2 * n);
-        const std::vector<double> ty = twiddles(d.n[1]), tz = twiddles(d.n[2]);
+        const std::vector<double> ty = twiddles(ny), tz = twiddles(nz);
         twy.resize(ty.size()); twy.from_host(ty.data(), 0, ty.size());
         twz.resize(tz.size()); twz.from_host(tz.data(), 0, tz.size());
     }
 };
 
+// The transforms of the spectrum W.w between the owned cells (layout Y of src/ysplit.hpp: the local y, z planes, as
+// ((k ny + j) nx + i)) and the modes of the x solve (layout S: the line of mode m at 2 m nx, m over the rank's block): along
+// y (lines over i, k) and z (lines over i, j) the DFT, or with a matrix My, Mz the dense eigenbasis of a pml axis (forward
+// V^-1, back V). Ranks along x only: y then z in place, as the single-rank solve (decision 38, bit for bit). Ranks along y
+// or z (decision 144): all-to-alls to whole z lines (ranks along z), to whole y lines, and with N_z < P to blocks of qy, each
+// transform where its lines are whole; back the reverse. W.w and W.t swap places with every all-to-all. src/ysplit.cpp.
+void to_modes(LineWork& W, const Domain& d, Comm& comm, const double* My, const double* Mz);
+void from_modes(LineWork& W, const Domain& d, Comm& comm, const double* My, const double* Mz);
+
 // The systems of all modes, the lines of W.w in place. coef(M) -> LineCoef (HD). One rank along x: Thomas per mode
-// (cyclic: Sherman-Morrison). x split over P = comm.dims[0] ranks (y, z not split): the partition method. The global
+// (cyclic: Sherman-Morrison). x split over P = comm.dims[0] ranks (the same modes on each): the partition method. The global
 // cyclic matrix is A' + (gam e_0 + s e_N-1)(e_0 + s/gam e_N-1)^T (Sherman-Morrison, A' tridiagonal with modified first
 // and last diagonal); A' x = r per rank: x = y + R_{p-1} u + L_{p+1} v with the local solutions T y = r, T u = -s e_0,
 // T v = -s e_n-1 and the neighbours' edge values R_{p-1} (last of rank p-1), L_{p+1} (first of rank p+1). These
 // interface values solve a block-tridiagonal system of 2 x 2 blocks, unknowns I_q = (R_{q-1}, L_q), q = 1 .. P-1, from
 // the edge values of all ranks (allgather, 10 per mode and rank); every rank solves it for all modes. Three right-hand
 // sides: Re r, Im r and w (the Sherman-Morrison vector). Non-cyclic modes: b0, bn on the first and last rank, no
-// Sherman-Morrison term.
+// Sherman-Morrison term. nm: the number of modes (lines) of this rank; with ranks along y or z (decision 144) the rank's block
+// of modes (src/ysplit.hpp, the same on every rank of a row along x), and the gather runs within the row.
 template <class Coef>
-void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef) {
-    const int nx = d.n[0], ny = d.n[1], nz = d.n[2], P = comm.dims[0], pr = comm.coords[0];
-    const long nm = long(ny) * nz;
+void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef, long nm) {
+    const int nx = d.n[0], P = comm.dims[0], pr = comm.coords[0];
     double* w = W.w.data();
     double* g = W.g.data();
     double* zc = W.z.data();
@@ -221,7 +241,8 @@ void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef) {
     });
     // B. the edge values of all ranks
     W.ex.to_host(W.exh.data(), 0, W.exh.size());
-    comm.allgather(W.exh.data(), int(10 * nm), W.gah.data());
+    if (comm.dims[1] * comm.dims[2] > 1) comm.allgather_x(W.exh.data(), int(10 * nm), W.gah.data());
+    else comm.allgather(W.exh.data(), int(10 * nm), W.gah.data());
     W.ga.from_host(W.gah.data(), 0, W.gah.size());
     const double* ga = W.ga.data();
     double* red = W.red.data();
@@ -280,5 +301,8 @@ void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef) {
         }
     });
 }
+// All modes of the local y, z planes (ranks along x only).
+template <class Coef>
+void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef) { solve_lines(W, d, comm, coef, long(d.n[1]) * d.n[2]); }
 
 }  // namespace xlines

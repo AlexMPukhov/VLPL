@@ -92,10 +92,18 @@ std::vector<double> FreeSpace::kernel(int ny, int nz, double hy, double hz) {
     return K;
 }
 
-FreeSpace::FreeSpace(const Domain& d) {
+FreeSpace::FreeSpace(const Domain& d, Comm* comm) {
     if (d.flat) throw std::runtime_error("numerics.free_space: Cart3D (not cartesian2d)");
-    nx_ = d.n[0]; ny_ = d.n[1]; nz_ = d.n[2]; my_ = 2 * ny_; mz_ = 2 * nz_;
-    if (ny_ != d.N[1] || nz_ != d.N[2]) throw std::runtime_error("numerics.free_space: ranks along x only");
+    nx_ = d.n[0]; ny_ = d.N[1]; nz_ = d.N[2]; my_ = 2 * ny_; mz_ = 2 * nz_;
+    if (ny_ != d.n[1] || nz_ != d.n[2]) {              // ranks along y or z: each rank of the slab solves some whole planes
+        if (!comm) throw std::runtime_error("FreeSpace: ranks along y or z need the communicator");
+        ys_.setup(d, *comm);
+        pl_ = ys_.planes(d);
+        const xlines::Box& b = pl_[size_t(ys_.p)];
+        nx_ = b.i1 - b.i0;
+        own_.resize(size_t(2) * d.owned());
+        pln_.resize(size_t(2) * std::max(b.size(), 1L));
+    }
     const double hy = d.h[1], hz = d.h[2];
     const std::vector<double> K = kernel(ny_, nz_, hy, hz);
     const int W = 2 * ny_ + 1;
@@ -113,8 +121,8 @@ FreeSpace::FreeSpace(const Domain& d) {
     kern_.upload(c);
     twy_.upload(xlines::twiddles(my_));
     twz_.upload(xlines::twiddles(mz_));
-    w_.resize(size_t(2) * nx_ * my_ * mz_);
-    t_.resize(size_t(2) * nx_ * my_ * mz_);
+    w_.resize(size_t(2) * std::max(nx_, 1) * my_ * mz_);
+    t_.resize(size_t(2) * std::max(nx_, 1) * my_ * mz_);
     for (int s = 0; s < 2; ++s) {
         rho_[s].resize(d);
         ec_[s][0].resize(d); ec_[s][1].resize(d);
@@ -148,9 +156,20 @@ void FreeSpace::solve(int s, const Domain& d, Comm& comm) {
     double* t = t_.data();
     const double* kn = kern_.data();
     const FV R = rho_[s].view(), Ey = ec_[s][0].view(), Ez = ec_[s][1].view();
+    const bool sp = ys_.on;
+    const int n0 = d.n[0], n1 = d.n[1];
+    if (sp) {                                                 // the charge to whole planes
+        double* o = own_.data();
+        for_owned(d, [=] HD(int i, int j, int k) {
+            const long q = 2 * ((long(k) * n1 + j) * n0 + i);
+            o[q] = R(i, j, k); o[q + 1] = 0;
+        });
+        ys_.move(comm, ys_.Y, own_.data(), pl_, pln_.data());
+    }
+    double* pl = sp ? pln_.data() : nullptr;
     par_for(long(nx) * my * mz, [=] HD(long L) {               // L = (kp my + jp) nx + i, zero padded
         const int i = int(L % nx), jp = int((L / nx) % my), kp = int(L / (long(nx) * my));
-        w[2 * L] = jp < ny && kp < nz ? R(i, jp, kp) : 0.0;
+        w[2 * L] = jp < ny && kp < nz ? (sp ? pl[2 * ((long(kp) * ny + jp) * nx + i)] : R(i, jp, kp)) : 0.0;
         w[2 * L + 1] = 0;
     });
     xlines::transform_y(w, t, nx, my, mz, nullptr, twy_.data(), -1);
@@ -164,7 +183,19 @@ void FreeSpace::solve(int s, const Domain& d, Comm& comm) {
     xlines::transform_z(w, t, nx, my, mz, nullptr, twz_.data(), +1);
     xlines::transform_y(w, t, nx, my, mz, nullptr, twy_.data(), +1);
     const double nrm = 1.0 / (double(my) * mz);
-    for_owned(d, [=] HD(int i, int j, int k) {                // rho real: Re = rho * Ky, Im = rho * Kz
+    if (sp) {                                                 // the two components back to the rank's cells
+        par_for(long(nx) * ny * nz, [=] HD(long q) {
+            const int i = int(q % nx), j = int((q / nx) % ny), k = int(q / (long(nx) * ny));
+            const long L = (long(k) * my + j) * nx + i;
+            pl[2 * q] = w[2 * L] * nrm; pl[2 * q + 1] = w[2 * L + 1] * nrm;
+        });
+        ys_.move(comm, pl_, pln_.data(), ys_.Y, own_.data());
+        const double* o = own_.data();
+        for_owned(d, [=] HD(int i, int j, int k) {
+            const long q = 2 * ((long(k) * n1 + j) * n0 + i);
+            Ey(i, j, k) = o[q]; Ez(i, j, k) = o[q + 1];
+        });
+    } else for_owned(d, [=] HD(int i, int j, int k) {         // rho real: Re = rho * Ky, Im = rho * Kz
         const long L = (long(k) * my + j) * nx + i;
         Ey(i, j, k) = w[2 * L] * nrm;
         Ez(i, j, k) = w[2 * L + 1] * nrm;

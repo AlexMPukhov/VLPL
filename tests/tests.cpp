@@ -23,6 +23,8 @@ void check(const std::string& name, bool ok, const std::string& info) {
 std::string fmt(const char* f, double a, double b) {
     char s[160]; std::snprintf(s, sizeof s, f, a, b); return s;
 }
+static int g_rank = 0;
+std::string tmp_deck(const std::string& name) { return name + "." + std::to_string(g_rank); }
 
 static Domain box(int nx, int ny, int nz, double hx, double hy, double hz, bool px = true) {
     Domain d;
@@ -50,6 +52,37 @@ static void test_reductions() {
         worst = std::max(worst, std::abs(s - want) + std::abs(m - (n3 ? 0.5 : 0.25)));
     }
     check("reductions: par_sum and par_max_abs exact", worst == 0, fmt("max error %.1e", worst));
+}
+
+// Warnings of the decomposition (Comm::notes, printed once by rank 0), against the rank counts worked out by hand:
+//  (a) 64 x 4 x 4 cells, guard width 3, all free: MPI_Dims_create puts 4 ranks as 2 x 2 x 1, 2 cells per rank in y;
+//      the fallback 4 x 1 x 1 is taken and reported; 2 ranks (2 x 1 x 1, 32 cells) and 1 rank report nothing;
+//  (b) 16 x 4 x 4, ranks along x only: 4 cells per rank on 4 ranks (>= 3, but < 2 x 3) is reported as thin; 8 on 2 is not.
+//  Other rank counts: only that every rank holds the same notes.
+static void test_decompose(Comm& comm) {
+    auto box = [&](int nx, int ny, int nz, const int want[3]) {
+        Domain d;
+        d.N[0] = nx; d.N[1] = ny; d.N[2] = nz;
+        d.h[0] = d.h[1] = d.h[2] = 0.5;
+        d.ng = 3;
+        comm.decompose(d, want);
+        return comm.notes;
+    };
+    const int any[3] = {0, 0, 0}, xonly[3] = {0, 1, 1};
+    const std::vector<std::string> a = box(64, 4, 4, any);
+    const int da[3] = {comm.dims[0], comm.dims[1], comm.dims[2]};
+    const std::vector<std::string> b = box(16, 4, 4, xonly);
+    const bool fa = a.size() == 1 && a[0].find("instead of the balanced") != std::string::npos;
+    const bool tb = b.size() == 1 && b[0].find("fewer than twice the guard width") != std::string::npos;
+    const double n = double(a.size() + 10 * b.size());
+    const bool ok0 = comm.allreduce_max(n) == -comm.allreduce_max(-n);   // the same notes on every rank
+    bool ok = ok0;
+    if (comm.size == 1) ok = ok && a.empty() && b.empty();
+    if (comm.size == 2) ok = ok && a.empty() && b.empty() && da[0] == 2;
+    if (comm.size == 4) ok = ok && fa && tb && da[0] == 4 && da[1] == 1 && da[2] == 1;
+    check("decomposition warnings: fallback from the balanced split, thin ranks", ok,
+          std::to_string(comm.size) + " ranks: " + std::to_string(a.size()) + " + " + std::to_string(b.size()) + " notes, dims " +
+              std::to_string(da[0]) + " x " + std::to_string(da[1]) + " x " + std::to_string(da[2]));
 }
 
 // The fixed-point add of the box deposit (two 32-bit adds with carry, decision 26): many threads of
@@ -873,44 +906,62 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);       // line-buffered: a crash in CI shows the last test reached
     Comm comm;
     comm.init(&argc, &argv);
-    // build/tests [name ...]: only the groups whose function name contains one of the names
-    auto run = [&](const char* name, const std::function<void()>& f) {
+    g_rank = comm.rank;   // tmp_deck: one temporary deck per rank
+    // build/tests [name ...]: only the groups whose function name contains one of the names. On several ranks (MPI
+    // build), a group of one-rank unit tests (serial = true: a box of one rank, want 1 x 1 x 1) is skipped with a line,
+    // and a group whose box cannot be split over the ranks (DecomposeError, thrown on every rank alike) stops there with a line.
+    int skipped = 0;
+    auto run = [&](const char* name, const std::function<void()>& f, bool serial = false) {
         bool sel = argc < 2;
         for (int i = 1; i < argc; ++i) sel = sel || std::strstr(name, argv[i]);
-        if (sel) f();
+        if (!sel) return;
+        if (serial && comm.size > 1) {
+            if (comm.rank == 0) std::printf("%-58s skip  one-rank unit tests (%d ranks)\n", name, comm.size);
+            ++skipped;
+            return;
+        }
+        try { f(); }
+        catch (const DecomposeError& e) {
+            if (comm.rank == 0) std::printf("%-58s skip  rest of the group: %s\n", name, e.what());
+            ++skipped;
+        }
     };
     run("test_env_alias", [&] { test_env_alias(); });
     run("test_reductions", [&] { test_reductions(); });
     run("test_block_add", [&] { test_block_add(); });
-    run("test_vacuum_shift", [&] { test_vacuum_shift(comm); });
-    run("test_vacuum_random", [&] { test_vacuum_random(comm); });
+    run("test_decompose", [&] { test_decompose(comm); });
+    run("test_vacuum_shift", [&] { test_vacuum_shift(comm); }, true);
+    run("test_vacuum_random", [&] { test_vacuum_random(comm); }, true);
     run("test_pushers", [&] { test_pushers(); });
     run("test_plasma_conservation", [&] { test_plasma_conservation(comm); });
     run("test_plasma_oscillation", [&] { test_plasma_oscillation(comm); });
-    run("test_continuity", [&] { test_continuity(comm); });
-    run("test_registry", [&] { test_registry(comm); });
+    run("test_continuity", [&] { test_continuity(comm); }, true);
+    run("test_registry", [&] { test_registry(comm); }, true);
     run("test_pipeline", [&] { test_pipeline(comm); });
-    run("test_geometry", [&] { test_geometry(comm); });
-    run("test_tiles", [&] { test_tiles(comm); });
+    run("test_geometry", [&] { test_geometry(comm); }, true);
+    run("test_tiles", [&] { test_tiles(comm); }, true);
     run("test_open_exit", [&] { test_open_exit(comm); });
     run("test_open_particles", [&] { test_open_particles(comm); });
-    run("test_tiled_deposit", [&] { test_tiled_deposit(comm); });
+    run("test_tiled_deposit", [&] { test_tiled_deposit(comm); }, true);
     run("test_tiled_auto", [&] { test_tiled_auto(comm); });
-    run("test_reach", [&] { test_reach(); });
+    run("test_reach", [&] { test_reach(); }, true);
     run("test_box_deposit", [&] { test_box_deposit(comm); });
     run("test_window", [&] { test_window(comm); });
     run("test_profile", [&] { test_profile(comm); });
     run("test_deck", [&] { test_deck(comm); });
+    run("test_safety", [&] { test_safety(comm); });
     run("test_beam", [&] { test_beam(comm); });
     run("test_diag", [&] { test_diag(comm); });
     run("test_lumi", [&] { test_lumi(comm); });
     run("test_free_space", [&] { test_free_space(comm); });
+    run("test_irip_zsplit", [&] { test_irip_zsplit(comm); });
     run("test_pml", [&] { test_pml(comm); });
     run("test_laser", [&] { test_laser(comm); });
     run("test_openpmd", [&] { test_openpmd(comm); });
     run("test_lasy", [&] { test_lasy(comm); });
     run("test_yee", [&] { test_yee(comm); });
     run("test_irip", [&] { test_irip(comm); });
+    run("test_irip_ysplit", [&] { test_irip_ysplit(comm); });
     run("test_rz", [&] { test_rz(comm); });
     run("test_rz_grid", [&] { test_rz_grid(comm); });
     run("test_xflux", [&] { test_xflux(comm); });
@@ -943,11 +994,16 @@ int main(int argc, char** argv) {
     run("test_ionization", [&] { test_ionization(comm); });
     run("test_analytic", [&] { test_analytic(comm); });
     run("test_qed", [&] { test_qed(comm); });
-    run("test_collisions", [&] { test_collisions(comm); });
+    run("test_collisions", [&] { test_collisions(comm); }, true);   // its own one-rank Comm per case
     run("test_pairs", [&] { test_pairs(comm); });
     run("test_plasma_state", [&] { test_plasma_state(comm); });
     run("test_hybrid", [&] { test_hybrid(comm); });
-    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "all passed", failures);
+    run("test_hybrid_kinds", [&] { test_hybrid_kinds(comm); });
+    run("test_fi_transport", [&] { test_fi_transport(comm); });
+    run("test_stiff_medium", [&] { test_stiff_medium(comm); });
+    run("test_species", [&] { test_species(comm); });
+    std::printf("%s: %d failure(s)%s\n", failures ? "FAILED" : "all passed", failures,
+                skipped ? (", " + std::to_string(skipped) + " group(s) skipped or cut short on " + std::to_string(comm.size) + " ranks").c_str() : "");
     comm.finalize();
     return failures ? 1 : 0;
 }

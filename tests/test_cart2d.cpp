@@ -35,6 +35,7 @@ static SpeciesConfig species(const char* name, double q, double m, double n) {
 // C1. The discrete continuity equation on the plane for random moves (also over several cells, split), and J_z: the
 //     total over the plane times h_x h_y h_z is sum q w v_z (the z factor of the 3D kernel summed over z).
 static void cart2d_continuity(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     for (int split : {0, 1})
         for (int order : {1, 2, 3}) {
             Domain d = split ? flat_box(comm, 12, 48, 0.3, 0.05, 0.4) : flat_box(comm, 12, 10, 0.3, 0.5, 0.4);
@@ -119,7 +120,9 @@ static void cart2d_plasma(Comm& comm) {
                 }
                 const std::string tag = std::string("cart2d ") + (sc == 2 ? "irip o5" : sv == Solver::IRip ? "irip" : "rip_cc") + " plasma shape " +
                                         std::to_string(order) + (neutral ? ", neutral, drift" : ", electron slab");
-                check(tag + ": Gauss law and div B", g < 1e-12 && db < 1e-12 && sim.fields->energy() > 0,
+                double W = sim.fields->energy();                  // over all ranks: on 8 ranks half of them have no cells (one cell in z)
+                comm.allreduce_sum(&W, 1);
+                check(tag + ": Gauss law and div B", g < 1e-12 && db < 1e-12 && W > 0,
                       fmt("max|dGauss| %.1e, max|divB| %.1e", g, db));
             }
 }
@@ -129,6 +132,7 @@ static void cart2d_plasma(Comm& comm) {
 //     harmonic has the static part and +-w only: the increments obey d^{n+1} + d^{n-1} = 2 cos(w dt) d^n. ky = 0: one cell
 //     per step (w dt = kx dx).
 static void cart2d_dispersion(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     for (Solver sv : {Solver::RipCC, Solver::IRip}) {
         const bool ir = sv == Solver::IRip;
         Domain d = flat_box(comm, 10, ir ? 8 : 6, 0.5, ir ? 0.125 : 0.6, 0.4, sv);
@@ -288,7 +292,7 @@ static double kinetic(const Simulation& sim) {
 }
 
 static void cart2d_equivalence(Comm& comm) {
-    const char* path = "cart2d_test_tmp.deck";
+    const std::string path = tmp_deck("cart2d_test_tmp.deck");
     { std::ofstream f(path); f << kFoil; }
     for (const char* sv : {"rip_cc", "irip"}) {
         std::vector<double> F[2][6];
@@ -325,12 +329,12 @@ static void cart2d_equivalence(Comm& comm) {
               fmt("fields %.1e of the peak", diff / peak) + fmt(", W_field %.1e, W_kin %.1e", wf[1] / wf[0] - 1, wk[1] / wk[0] - 1) +
                   fmt(", Gauss 2D %.1e", gd[1]));
     }
-    std::remove(path);
+    std::remove(path.c_str());
 }
 
 // C6. The TFSF plane with exact plane waves in 2D (the TNSA benchmark's source): no field left of the plane, at 0 and 30 deg.
 static void cart2d_tfsf_modes(Comm& comm) {
-    const char* path = "cart2d_modes_tmp.deck";
+    const std::string path = tmp_deck("cart2d_modes_tmp.deck");
     { std::ofstream f(path); f << kFoil; }
     for (const char* sv : {"rip_cc", "irip"})
         for (const char* ang : {"0deg", "30deg"}) {
@@ -363,7 +367,7 @@ static void cart2d_tfsf_modes(Comm& comm) {
             check(std::string("cart2d tfsf modes (") + sv + ", " + ang + "): no leakage", left < 1e-13 * peak && peak > 1,
                   fmt("left of the plane %.1e of the peak %.2f", left / peak, peak));
         }
-    std::remove(path);
+    std::remove(path.c_str());
 }
 
 // C7. Moving window in 2D: a laser through the open left edge (the inflow hook), a hot plasma with a ramp entering at the right
@@ -414,7 +418,7 @@ output {
 )";
 
 static void cart2d_window(Comm& comm) {
-    const char* path = "cart2d_window_tmp.deck";
+    const std::string path = tmp_deck("cart2d_window_tmp.deck");
     { std::ofstream f(path); f << kWin; }
     for (const char* sv : {"rip_cc", "irip"}) {
         Deck dk = Deck::read(path);
@@ -429,14 +433,15 @@ static void cart2d_window(Comm& comm) {
         check(std::string("cart2d moving window (") + sv + ", laser through the left edge, hot plasma entering): Gauss law",
               g < 1e-12 && n > 1000 && sim.dom.wx > 100, fmt("max|dGauss| %.1e, %.0f electrons", g, n) + fmt(", window %.0f cells", double(sim.dom.wx)));
     }
-    std::remove(path);
+    std::remove(path.c_str());
 }
 
 // The filter choice (decisions 71, 91): numerics.filter = projection falls back to the local filter where the projection
 // cannot run (here: CPML in y), with a warning; an explicit local filter stays; the plain foil keeps the projection. The
 // default is the binomial filter (decision 91), with CPML too (it needs no transform).
 static void cart2d_filter_fallback(Comm& comm) {
-    const char* path = "cart2d_fallback_tmp.deck";
+    if (comm.size > 1) return;  // the foil keeps the projection only with ranks along x: the choice is checked on one rank
+    const std::string path = tmp_deck("cart2d_fallback_tmp.deck");
     { std::ofstream f(path); f << kFoil; }
     bool loc[5], bin[5];
     const char* ov[5] = {"numerics.filter=projection", "numerics.filter=projection", "numerics.filter=local", "", ""};
@@ -450,7 +455,7 @@ static void cart2d_filter_fallback(Comm& comm) {
         loc[q] = sim.cfg.filter_local;
         bin[q] = sim.cfg.filter_binomial;
     }
-    std::remove(path);
+    std::remove(path.c_str());
     check("numerics.filter: the projection falls back to the local filter with CPML in y (and with ranks in y, z); default binomial",
           !loc[0] && loc[1] && loc[2] && !bin[0] && !bin[1] && !bin[2] && bin[3] && !loc[3] && bin[4] && !loc[4],
           std::string(loc[0] ? "foil local" : "foil projection") + (loc[1] ? ", pml local" : ", pml projection") +
@@ -467,6 +472,7 @@ static void cart2d_filter_fallback(Comm& comm) {
 //         dy; without the cap 6.5 at dy = dx/5 and 12.6 at dx/10, decision 77);
 //     the Gauss law and div B with plasma: C2 (cart2d_plasma) runs iRIP with both closures.
 static void cart2d_o5(Comm& comm) {
+    if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     double worst = 0, wdt = 0, pred = 0, gain = 0;
     for (double ry : {0.25, 3.2})
         for (int c = 0; c < 3; ++c) {

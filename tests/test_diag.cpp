@@ -6,10 +6,11 @@
 #include "beam_diag.hpp"
 #include "sim.hpp"
 
-static Species make_species(const std::vector<double> h[Species::NC], double q, double m) {
+// rank 0 holds the particles, the other ranks none: the moments are sums over the ranks (beam_diag.cpp)
+static Species make_species(Comm& comm, const std::vector<double> h[Species::NC], double q, double m) {
     Species s;
     s.q = q; s.m = m; s.name = "b";
-    s.append(h);
+    if (comm.rank == 0) s.append(h);
     return s;
 }
 
@@ -26,7 +27,7 @@ static void diag_moments(Comm& comm) {
         for (int c = 0; c < Species::NC; ++c) h[c].push_back(v[c]);
         h[Species::UY].back() += 0.3 * (h[Species::Y].back() - 2);             // a correlation y - uy
     }
-    const Species s = make_species(h, -1, 1);
+    const Species s = make_species(comm, h, -1, 1);
     const double gmin = 70;
     const BeamMoments m = beam_moments(s, gmin, comm);
     // reference
@@ -71,7 +72,7 @@ static void diag_emittance(Comm& comm) {
         const double v[Species::NC] = {1, a * std::cos(ph), 0, 100, b * std::sin(ph), 0, 1};
         for (int c = 0; c < Species::NC; ++c) h[c].push_back(v[c]);
     }
-    const BeamMoments m = beam_moments(make_species(h, -1, 1), 1, comm);
+    const BeamMoments m = beam_moments(make_species(comm, h, -1, 1), 1, comm);
     const double want = a * b / 2;
     check("beam diagnostics: emittance of an ellipse = a b / 2", std::abs(m.eps_y - want) < 1e-13 * want && m.eps_z == 0,
           fmt("eps_y %.15g, exact %.15g", m.eps_y, want));
@@ -93,7 +94,7 @@ static void diag_spectrum(Comm& comm) {
         }
     const double v[Species::NC] = {0, 0, 0, 400, 0, 0, 7};      // beyond e_max: in no bin
     for (int c = 0; c < Species::NC; ++c) h[c].push_back(v[c]);
-    const std::vector<double> got = beam_spectrum(make_species(h, -1, mass), 30, bins, ekmax, comm);
+    const std::vector<double> got = beam_spectrum(make_species(comm, h, -1, mass), 30, bins, ekmax, comm);
     double err = 0;
     for (int b = 0; b < bins; ++b) err = std::max(err, std::abs(got[size_t(b)] - want[size_t(b)]));
     check("beam diagnostics: spectrum exact at bin centres, gamma_min, e_max", err < 1e-12 && got.size() == size_t(bins),
