@@ -66,7 +66,7 @@ numerical dispersion. Put the laser or beam along it.
 - **Explicit or implicit:** choose the cells from the physics first; if the explicit condition then holds, take the
   explicit solver (cheaper per step, any MPI decomposition), otherwise the implicit one. The code stops with
   `unstable: ...` when an explicit deck violates the condition.
-- **Number of steps = length / dx** (dx ~ lambda0 / 16 ... 32). Long underdense stages are expensive in the lab
+- **Number of steps = length / dx** (dx ~ lambda0 / 16 ... 32, finer for a0 >~ 5). Long underdense stages are expensive in the lab
   frame: use the boosted frame (`boost` block), or say that a reduced model fits better
   (`references/physics_rules.md`, section 6).
 
@@ -194,6 +194,10 @@ Details and reasons: `references/physics_rules.md`.
 2. **Resolution:** `grid.dx` <= lambda0 / 16 (first look), lambda0 / 32 (quantitative, and always in a boosted
    frame); transverse cell <= waist / 20 and <= (c / omega_p) / 5; solid targets lambda0 / 40 with
    `numerics.shape = 3` (3D) or 2 and `numerics.filter_passes = 1`.
+   **Strong laser, a0 >~ 5: `grid.dx` <= lambda0 / (3 a0)** with the largest a0 in the run (self-focusing raises it):
+   the particle step is c dt = `grid.dx`, and a longer one gives the electrons in the laser field too little energy
+   (a0 = 17: 40 % too little at lambda0 / 20). Foams and other near-critical targets: read section 7 of
+   `references/physics_rules.md` first.
 3. **Stability:** explicit solvers must satisfy the condition of the table above (checked by the code);
    omega_p dt = 2 pi (dx / lambda0) sqrt(n / n_c) < 2 always, <= 0.2 for wakefields. Beyond: `numerics.mover =
    implicit` or a `medium` block.
@@ -243,7 +247,9 @@ A deck is done only when these hold. Do them in this order.
    and report numbers, not impressions.
 6. **Convergence,** for any number the user will rely on: one more run with the cells along the axis halved (then
    the transverse cells, then twice the particles). For a first look it may be skipped; then say that it was not
-   done.
+   done. An energy spectrum that agrees does not show that the angles are right: compare the angular distribution
+   separately, in RZ also with two more modes. A comparison with another code tests the common step size only if
+   the two steps differ.
 
 ## Running
 

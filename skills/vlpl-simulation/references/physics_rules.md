@@ -68,6 +68,7 @@ omega_p dt) or a particle-free `medium` block.
 | quantity | rule |
 |---|---|
 | laser along x, lab frame | `grid.dx` <= lambda0 / 16 for a first look (the examples), lambda0 / 32 for quantitative wakes and ionization; the phase velocity is exact at any dx, the resolution is needed for the particles' response |
+| strong laser, a0 >~ 5 | `grid.dx` <= lambda0 / (3 a0), a0 = the largest value in the run: section 7 |
 | boosted frame | lab `grid.dx` <= lambda0 / 32: the plasma streams into the laser, so the same accuracy needs about (1 + beta) finer cells (measured at gamma = 2: wake 15 - 21 % too strong at lambda0 / 16, 0.5 - 1.9 % at lambda0 / 32) |
 | transverse cell, underdense plasma | h_perp <= waist / 20 and <= (c / omega_p) / 5 |
 | plasma wavelength along x | automatically resolved when the laser is; without a laser dx <= lambda_p / 30 and <= sigma_x / 5 of the shortest bunch |
@@ -153,3 +154,49 @@ to metres of wakefield acceleration, beam transport, undulators and FEL use a re
 github.com/AlexMPukhov/GEM-PIC-RZ, a window moving at c with steps of micrometres; or the quasi-static QUARZ,
 github.com/AlexMPukhov/QUARZ, for beam drivers), or a boosted frame here. Say so before writing a deck, with the
 step count (`scripts/vlpl_numbers.py` prints it).
+
+## 7. Strong laser pulses in foams and near-critical plasma (a0 >~ 5, n ~ 0.01 - 2 n_c)
+
+Direct laser acceleration, channels in pre-ionized foams, electron sources for gammas and neutrons. The rules for weak
+pulses are not enough here.
+
+1. **Step along the axis.** The particles are pushed with c dt = `grid.dx` (RZ `grid.dz`), and an electron that starts
+   from rest in a strong field turns relativistic within a small part of the period. Largest kinetic energy of electrons
+   at rest overrun by a 10 fs pulse (plane wave, vacuum, `numerics.pusher = higuera_cary`), relative to the converged value:
+
+   | a0 | lambda0 / 20 | lambda0 / 30 | lambda0 / 40 | lambda0 / 60 | lambda0 / 80 |
+   |---|---|---|---|---|---|
+   | 5 | -6 % | -4 % | -2 % | -1 % | -1 % |
+   | 10 | -20 % | -6 % | -4 % | -1 % | 0 |
+   | 17.4 | -42 % | -25 % | -13 % | -1 % | -1 % |
+   | 24.6 | -39 % | -40 % | -26 % | -10 % | 0 |
+
+   So `grid.dx` <= lambda0 / (3 a0), with the largest a0 of the run: self-focusing can double or triple the a0 of the deck.
+   `boris` needs the same step. The cost grows with the square of the number of cells per wavelength: test the step on a
+   short target first. Electrons trapped in the wake and pushed by E_z depend on it less; their injection may still.
+2. **Transverse cell.** (c / omega_p) / 5 with the peak density; at n_c the skin depth is lambda0 / 6.3. A cell of lambda0 / 2
+   does not resolve the channel or the filaments, in any code.
+3. **RZ modes and angles.** `grid.modes = 3` is the minimum for a linearly polarized pulse here. Angular distributions,
+   the beam pointing and filaments need a second run with two more modes, or 3D: the energy spectrum can agree with a 3D
+   run while the forward cone does not. More modes need a smaller step (with `grid.dr` = 3 `grid.dz` the explicit solver is
+   stable with 3 modes and unstable with 5): refine `grid.dz`, which item 1 asks for anyway, or take `irip`. A beam that leaves at
+   an angle although pulse and target are symmetric grew from noise: repeat with another `numerics.seed` before you quote the
+   direction.
+4. **Boundary and noise.** `grid.boundary_r = absorbing`: the scattered light must not return from the wall. Look for the
+   warnings about grid heating (cold dense plasma) and about the particle number at the start of the run.
+5. **Target length.** The energy of the fastest electrons rises, reaches a maximum and falls again when they
+   outrun the accelerating phase or the pulse is depleted. Print the largest energy against the position before you
+   choose the length: a target that is too long gives back what was gained.
+6. **What leaves the target.** Run until the slowest electrons that are to be counted have passed the plane of
+   the count, with a window long enough to keep them. Electrons that the window left behind are lost from the count: say so,
+   or enlarge the window. Give charge and energy with the angle and energy cuts.
+7. **Energy balance.** Compare the energy of the electrons, ions and fields with the pulse energy that entered. An
+   efficiency above ~40 % into fast electrons needs this check first.
+8. **Radiation.** At n ~ n_c and energies of hundreds of MeV the radiation loss can matter: estimate it, or use the `qed`
+   block.
+9. **Compare like with like.** Same wavelength, energy, duration and spot. The same pulse energy at twice the duration is
+   half the power. n_c depends on the wavelength: give densities in cm^-3 as well.
+
+Orders of magnitude for the quasi-monoenergetic electrons in the bubble regime (Gordienko and Pukhov, Phys. Plasmas 12,
+043109 (2005)), P_rel = 8.5 GW, valid for c tau below the bubble radius: E = 0.65 m c^2 sqrt(P / P_rel) c tau / lambda0,
+N = 1.8 / (k0 r_e) sqrt(P / P_rel). 1 PW, 30 fs, 1 um: 1 GeV, 5 nC.
