@@ -9,7 +9,7 @@
   --density   electron density in cm^-3          --lambda0  laser wavelength in um (default 0.8)
   --a0        normalized laser amplitude         --waist    spot w0 in um (1/e of the field)
   --tau       FWHM of the intensity in fs        --length   propagation length in mm (default 1)
-  --cells     cells per laser wavelength along the axis (default 16, at least 3 a0: first look; 32: quantitative)
+  --cells     cells per laser wavelength along the axis (default 16: first look, 30 for a0 >= 5; 32: quantitative)
   --geometry  rz (default) or 3d                 --modes    azimuthal modes of an RZ run (default 2)
   --boost     Lorentz factor of a boosted frame  --periods  plasma periods kept behind the pulse (default 1.5)
 
@@ -37,7 +37,7 @@ def main():
     ap.add_argument("--periods", type=float, default=1.5)
     a = ap.parse_args()
 
-    need = int(math.ceil(3 * a.a0))                 # the particle step in a strong field: physics_rules.md, section 7
+    need = 30 if a.a0 >= 5 else 0                   # the step in a strong field, in plasma: physics_rules.md, section 7
     if a.cells is None:
         a.cells = max(16, need)
 
@@ -91,8 +91,11 @@ def main():
           % (ax, ax, ax, a.cells, dx, ax, nx, box, (box - 2 * head) / lp))
     print("    omega_p dt = %.3g  (plasma frequency %.2g %% fast; limit 2)" % (wpdt, 100 * (2 * math.asin(wpdt / 2) / wpdt - 1)))
     if a.cells < need:
-        print("    WARNING: a0 = %g needs at least %d cells per wavelength (3 a0); electrons in the laser field get too little energy"
+        print("    WARNING: a0 = %g in plasma needs about %d cells per wavelength (bubble field at 20 cells: 1 - 6 %% off, at 16: 2 - 10 %%)"
               % (a.a0, need))
+    if a.a0 >= 5 and a.cells < 3 * a.a0:
+        print("    note: electrons that stay in the laser wave (vacuum, perhaps long thin channels) need up to %d cells (3 a0): compare two steps"
+              % math.ceil(3 * a.a0))
     print("    laser.delay = %.4g fs (default 2 x duration), window.start = %.4g fs, the plasma from %s = %.4g um on,"
           % (delay, wstart, ax, xmin))
     print("    up-ramp %.4g um, laser.focus = %.4g um (end of the ramp)" % (ramp, xmin + ramp))

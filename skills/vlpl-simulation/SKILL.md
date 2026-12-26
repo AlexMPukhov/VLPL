@@ -194,9 +194,9 @@ Details and reasons: `references/physics_rules.md`.
 2. **Resolution:** `grid.dx` <= lambda0 / 16 (first look), lambda0 / 32 (quantitative, and always in a boosted
    frame); transverse cell <= waist / 20 and <= (c / omega_p) / 5; solid targets lambda0 / 40 with
    `numerics.shape = 3` (3D) or 2 and `numerics.filter_passes = 1`.
-   **Strong laser, a0 >~ 5: `grid.dx` <= lambda0 / (3 a0)** with the largest a0 in the run (self-focusing raises it):
-   the particle step is c dt = `grid.dx`, and a longer one gives the electrons in the laser field too little energy
-   (a0 = 17: 40 % too little at lambda0 / 20). Foams and other near-critical targets: read section 7 of
+   **Strong laser, a0 >~ 5, in plasma: `grid.dx` about lambda0 / 30** (error of the bubble field at most 1.5 % up to a0 = 20;
+   lambda0 / 16: 10 %). Electrons that stay in the laser wave, as in vacuum, need up to lambda0 / (3 a0): for direct laser
+   acceleration in long thin channels compare two steps. Foams and other near-critical targets: read section 7 of
    `references/physics_rules.md` first.
 3. **Stability:** explicit solvers must satisfy the condition of the table above (checked by the code);
    omega_p dt = 2 pi (dx / lambda0) sqrt(n / n_c) < 2 always, <= 0.2 for wakefields. Beyond: `numerics.mover =

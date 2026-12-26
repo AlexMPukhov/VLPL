@@ -68,7 +68,7 @@ omega_p dt) or a particle-free `medium` block.
 | quantity | rule |
 |---|---|
 | laser along x, lab frame | `grid.dx` <= lambda0 / 16 for a first look (the examples), lambda0 / 32 for quantitative wakes and ionization; the phase velocity is exact at any dx, the resolution is needed for the particles' response |
-| strong laser, a0 >~ 5 | `grid.dx` <= lambda0 / (3 a0), a0 = the largest value in the run: section 7 |
+| strong laser, a0 >~ 5, in plasma | `grid.dx` about lambda0 / 30 (measured up to a0 = 20); finer, up to lambda0 / (3 a0), for electrons that stay in the laser wave (vacuum, perhaps long thin channels): section 7 |
 | boosted frame | lab `grid.dx` <= lambda0 / 32: the plasma streams into the laser, so the same accuracy needs about (1 + beta) finer cells (measured at gamma = 2: wake 15 - 21 % too strong at lambda0 / 16, 0.5 - 1.9 % at lambda0 / 32) |
 | transverse cell, underdense plasma | h_perp <= waist / 20 and <= (c / omega_p) / 5 |
 | plasma wavelength along x | automatically resolved when the laser is; without a laser dx <= lambda_p / 30 and <= sigma_x / 5 of the shortest bunch |
@@ -160,9 +160,24 @@ step count (`scripts/vlpl_numbers.py` prints it).
 Direct laser acceleration, channels in pre-ionized foams, electron sources for gammas and neutrons. The rules for weak
 pulses are not enough here.
 
-1. **Step along the axis.** The particles are pushed with c dt = `grid.dx` (RZ `grid.dz`), and an electron that starts
-   from rest in a strong field turns relativistic within a small part of the period. Largest kinetic energy of electrons
-   at rest overrun by a 10 fs pulse (plane wave, vacuum, `numerics.pusher = higuera_cary`), relative to the converged value:
+1. **Step along the axis.** The particles are pushed with c dt = `grid.dx` (RZ `grid.dz`). **In a plasma take about
+   lambda0 / 30** for a0 up to 20; the step need not shrink as 1 / a0. Error of the on-axis accelerating field in the first bubble
+   (RZ, 2 modes, cold plasma of density 0.002 a0 n_c, after 33 um, rms against the finest run, without the spike at the rear):
+
+   | a0 | lambda0 / 10 | lambda0 / 16 | lambda0 / 20 | lambda0 / 30 | lambda0 / 40 |
+   |---|---|---|---|---|---|
+   | 5 | 9 % | 2.5 % | 1 % | 0.3 % | 0.2 % |
+   | 10 | 17 % | 6 % | 4 % | 0.7 % | 0.3 % |
+   | 20 | 29 % | 10 % | 6 % | 1.5 % | 0.5 % |
+
+   The trapped charge is more sensitive than the field: at a0 = 20 the charge above 50 MeV was three times too large at
+   lambda0 / 16 and 20 % too large at lambda0 / 20, against lambda0 / 30 (one run each).
+   In a foam near n_c the bulk of the fast electrons depends on the step weakly; the few fastest electrons scatter from run
+   to run: compare them over several seeds (item 3), not from single runs.
+
+   **Finer steps, up to lambda0 / (3 a0), are needed where electrons stay in the laser wave itself,** nearly as in vacuum. Largest
+   kinetic energy of electrons at rest overrun by a 10 fs plane wave in vacuum (`numerics.pusher = higuera_cary`; `boris` needs the
+   same step), relative to the converged value:
 
    | a0 | lambda0 / 20 | lambda0 / 30 | lambda0 / 40 | lambda0 / 60 | lambda0 / 80 |
    |---|---|---|---|---|---|
@@ -171,17 +186,17 @@ pulses are not enough here.
    | 17.4 | -42 % | -25 % | -13 % | -1 % | -1 % |
    | 24.6 | -39 % | -40 % | -26 % | -10 % | 0 |
 
-   So `grid.dx` <= lambda0 / (3 a0), with the largest a0 of the run: self-focusing can double or triple the a0 of the deck.
-   `boris` needs the same step. The cost grows with the square of the number of cells per wavelength: test the step on a
-   short target first. Electrons trapped in the wake and pushed by E_z depend on it less; their injection may still.
+   Direct laser acceleration in a long channel of low density lies between the two tables and was not measured: compare two steps on a
+   shorter target before the long run. The same holds for a0 > 20. The cost grows with the square of the number of cells per wavelength.
 2. **Transverse cell.** (c / omega_p) / 5 with the peak density; at n_c the skin depth is lambda0 / 6.3. A cell of lambda0 / 2
    does not resolve the channel or the filaments, in any code.
 3. **RZ modes and angles.** `grid.modes = 3` is the minimum for a linearly polarized pulse here. Angular distributions,
    the beam pointing and filaments need a second run with two more modes, or 3D: the energy spectrum can agree with a 3D
    run while the forward cone does not. More modes need a smaller step (with `grid.dr` = 3 `grid.dz` the explicit solver is
    stable with 3 modes and unstable with 5): refine `grid.dz`, which item 1 asks for anyway, or take `irip`. A beam that leaves at
-   an angle although pulse and target are symmetric grew from noise: repeat with another `numerics.seed` before you quote the
-   direction.
+   an angle although pulse and target are symmetric did not come from the set-up: repeat with a small electron temperature
+   (`uth_x`, `uth_y`, `uth_z` = 0.005, 13 eV) and two values of `numerics.seed` before you quote the direction. In a cold plasma without
+   collisions, ionization or `qed` the seed changes nothing: the second run is the first one again, digit by digit.
 4. **Boundary and noise.** `grid.boundary_r = absorbing`: the scattered light must not return from the wall. Look for the
    warnings about grid heating (cold dense plasma) and about the particle number at the start of the run.
 5. **Target length.** The energy of the fastest electrons rises, reaches a maximum and falls again when they
