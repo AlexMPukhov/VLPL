@@ -30,6 +30,22 @@ the NRL formulary's quantum e-i log to 0.1); Smilei 5.1 uses h / (2 p*) (Collisi
 larger, which lowers lnL by ln 2 pi = 1.84 wherever the quantum limit sets b_min (T_e >~ 10 eV); `quantum_bmin = h` keeps it
 for comparisons with Smilei (decision 94, "Dense plasmas" below).
 
+The Debye length does not see the flow of the plasma (decision 160): 1 / lambda_D^2 = sum n <q>^2 / T with n and T = m <u^2 / gamma> / 3 in the frame
+that moves with the mean velocity of all particles of the cell, weighted with m^2 w (in practice the ions; with m w
+a relativistic bunch of 0.1 n_c would already heat Al ions at rest apparently by 4 eV). Before 2026-12-25 T
+was taken in the lab frame, as Smilei does: the ions of an expanding plasma, whose flow energy can exceed T_i many times, then did not
+screen, and lnL was too large. The velocity of a species relative to this frame stays in its T (quiver velocity, beams): fast particles do
+not screen, and a cold relativistic bunch does not shorten the Debye length of the plasma it crosses. The frame comes from the same particles, which
+takes the fraction h = sum (m^2 w)^2 / (M_s M), M = sum m^2 w, of T away (1 / N for N equal ions); T is divided by 1 - h. With a single ion in the cell its
+temperature is unknown and the lab frame is used: load at least two macro-ions per cell for a flowing plasma. Test C11.
+
+`coulomb_log_form = multifs` (decision 158; an option for comparisons, only in blocks electrons - ions): the logarithm of the
+hydro code MULTI-fs (Ramis et al., Comput. Phys. Commun. 183, 637 (2012)), lnL = ln(1 + max(1, b_max / b_min)), b_max = v_th / max(omega_p,
+omega_0), v_th = sqrt(T_e / m) (screening by the electrons only), 1 / b_min = 2 min(sqrt(m T_e) / hbar, T_e / (Z e^2)). One value per cell,
+from n_e and T_e of all electrons and the mean charge of the block's ions; no floor except ln 2. The code uses omega_0 below n_c for laser
+absorption and omega_p for transport; here one logarithm serves both, with omega_0. For Al (Z = 11) at 0.8 um, T_i = T_e / 5:
+10 n_c, 500 eV 4.4 (perez 3.1); n_c, 1 keV 6.6 (5.0). Test C10: seven states against an independent implementation, 4e-9.
+
 Unequal weights (Nanbu and Yonemura, J. Comput. Phys. 145, 639 (1998), as Smilei): particle 1 is deflected with the
 probability w2 / max(w1, w2), particle 2 with w1 / max(w1, w2) (one uniform for both). Momentum and energy are then conserved
 on average only.
@@ -82,6 +98,7 @@ collisions <name> {                  # any number of blocks; the name only label
   angle       = nanbu                # nanbu | smilei5
   low_t_cap   = true                 # Perez's low-temperature limit s <= s' (false: none; see "Dense plasmas")
   quantum_bmin = hbar                # automatic lnL: quantum b_min hbar / (2 p*) | h (h / (2 p*), as Smilei 5.1)
+  coulomb_log_form = perez           # automatic lnL: perez | multifs (electron-ion blocks only)
   ionizing    = false                # impact ionization (an electron species: charge -1, mass 1; an ion species with element
                                      #   and charge_state, which then carries a charge state per particle)
   ionization_electrons = electrons   # species of the new electrons (default: the electron species of the block)
@@ -92,7 +109,7 @@ changed by the collisions (0 to round-off with equal weights); ionizing blocks a
 of the blocks <u_x>, <u_y>, <u_z>, T_a = m <(u_a - <u_a>)^2 / gamma> and <E_kin> (m_e c^2).
 
 ## Tests
-- tests/test_collisions.cpp (C1-C9, I0-I2), numbers in "Results".
+- tests/test_collisions.cpp (C1-C11, I0-I2), numbers in "Results".
 - bench/collisions_epoch/: solid-density e-p relaxation against EPOCH 4.20.1, Smilei 5.1, NRL and the dense-plasma Coulomb
   logarithms (dense_plasma.py: Lee-More, GMS, BPS; the statistics of the cap).
 - tests/mpi.sh: examples/collisions_2d.deck (dense Al plasma, e-e, e-i with impact ionization, i-i; NP ranks along x) and

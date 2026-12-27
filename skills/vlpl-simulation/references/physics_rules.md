@@ -170,6 +170,7 @@ pulses are not enough here.
    | 10 | 17 % | 6 % | 4 % | 0.7 % | 0.3 % |
    | 20 | 29 % | 10 % | 6 % | 1.5 % | 0.5 % |
 
+   The error grows with the path: at a0 = 20 and lambda0 / 30 it is 4 % after 65 um.
    The trapped charge is more sensitive than the field: at a0 = 20 the charge above 50 MeV was three times too large at
    lambda0 / 16 and 20 % too large at lambda0 / 20, against lambda0 / 30 (one run each).
    In a foam near n_c the bulk of the fast electrons depends on the step weakly; the few fastest electrons scatter from run

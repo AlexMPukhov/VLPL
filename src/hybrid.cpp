@@ -72,6 +72,12 @@ HybridConfig hybrid_block(const Deck& d, double k0, bool rz, bool flat) {
         h.nu_given = d.has(b, "collision_frequency");
         h.nu = d.num(b, "collision_frequency", Kind::None, 0.0);
     }
+    h.ei_exchange = d.flag(b, "ei_exchange", h.spitzer);
+    h.conduction = d.flag(b, "heat_conduction", h.spitzer);
+    if ((h.ei_exchange || h.conduction) && !h.spitzer && !(h.nu > 0))
+        throw std::runtime_error("hybrid.ei_exchange, heat_conduction: need collision_frequency (spitzer, lee_more or a number > 0)");
+    h.flux_limit = d.num(b, "heat_flux_limit", Kind::None, 0.1);
+    if (h.flux_limit < 0) throw std::runtime_error("hybrid.heat_flux_limit >= 0 (0: no limit)");
     h.gamma = d.num(b, "gamma", Kind::None, 5.0 / 3.0);
     h.ppc[0] = int(d.integer(b, "ppc_x", 2));
     h.ppc[1] = int(d.integer(b, "ppc_y", 2));
@@ -100,10 +106,19 @@ HybridConfig hybrid_block(const Deck& d, double k0, bool rz, bool flat) {
     h.collisions = d.flag(b, "collisions", true);
     h.coulomb_log = d.num(b, "coulomb_log", Kind::None, 0.0);
     if (h.coulomb_log < 0) throw std::runtime_error("hybrid.coulomb_log >= 0 (0: automatic)");
+    {
+        const std::string f = d.str(b, "coulomb_log_form", "perez");
+        if (f != "perez" && f != "multifs") throw std::runtime_error("hybrid.coulomb_log_form: perez (default) or multifs");
+        h.log_multifs = f == "multifs";
+        if (h.log_multifs && h.coulomb_log > 0) throw std::runtime_error("hybrid.coulomb_log_form = multifs: is automatic, not with coulomb_log > 0");
+    }
     if (d.has(b, "return_density") && h.pstate.empty()) throw std::runtime_error("hybrid.return_density: only with plasma_state");
     if (!h.pstate.empty()) {
         h.return_density = d.has(b, "return_density") ? d.num(b, "return_density", Kind::Density) : h.switch_density;
         if (h.return_density < 0) throw std::runtime_error("hybrid.return_density >= 0 (0: markers stay markers)");
+        h.electron_return = d.flag(b, "electron_return", h.return_density > 0 && h.motional && h.motional_form == 1);
+        if (h.electron_return && !(h.return_density > 0 && h.motional && h.motional_form == 1))
+            throw std::runtime_error("hybrid.electron_return: needs return_density > 0 and motional with motional_form = charge");
         const std::string rf = d.str(b, "return_density_from", "all");
         if (rf != "markers" && rf != "all") throw std::runtime_error("hybrid.return_density_from: markers or all");
         h.return_all = rf == "all";
@@ -111,7 +126,8 @@ HybridConfig hybrid_block(const Deck& d, double k0, bool rz, bool flat) {
         if (h.switch_atoms < 0) throw std::runtime_error("hybrid.switch_atoms >= 0 (0: the switch on n_e only)");
         h.return_atoms = d.has(b, "return_atoms") ? d.num(b, "return_atoms", Kind::Density) : h.switch_atoms;
         if (h.return_atoms < 0) throw std::runtime_error("hybrid.return_atoms >= 0");
-    } else if (d.has(b, "return_atoms")) throw std::runtime_error("hybrid.return_atoms: only with plasma_state");
+    } else if (d.has(b, "electron_return")) throw std::runtime_error("hybrid.electron_return: only with plasma_state");
+    else if (d.has(b, "return_atoms")) throw std::runtime_error("hybrid.return_atoms: only with plasma_state");
     h.ionization = d.flag(b, "ionization", false);
     if (h.ionization && h.element.empty()) throw std::runtime_error("hybrid.ionization: needs element (the ionization energies)");
     h.recombination = d.flag(b, "recombination", false);
@@ -200,7 +216,7 @@ struct Nodes {
     double w[3][2];
 };
 inline void nodes(const Domain& d, int c, const double r[3], Nodes& N) {
-    static const double off[3][3] = {{0, 0, 0}, {0.5, 0.5, 0}, {0.5, 0, 0.5}};
+    static const double off[4][3] = {{0, 0, 0}, {0.5, 0.5, 0}, {0.5, 0, 0.5}, {0.5, 0, 0}};   // 3: the charge positions
     for (int a = 0; a < 3; ++a) {
         if (a == 2 && d.flat) { N.i0[2] = 0; N.w[2][0] = 1; N.w[2][1] = 0; continue; }
         const double s = (r[a] - d.lo(a)) / d.h[a] - off[c][a], fl = std::floor(s), f = s - fl;
@@ -462,17 +478,19 @@ void Hybrid::setup(const Domain& d, Comm& comm, Medium& M, const HybridConfig& c
     rebuild = 0;
 }
 
-double hybrid_spitzer_nu(double ne, double ni, double z, double te, double lambda0, double lnl_fixed) {
-    constexpr double RE_SI = 2.8179403262e-15, LCBAR_SI = 3.8615926796e-13, MC2_EV = 510998.95;
+double hybrid_coulomb_log(double ne, double ni, double z, double te, double ti, double lambda0, double z2n) {
+    const double k0 = 2 * M_PI / lambda0, kre = k0 * 2.8179403262e-15, lc = 3.8615926796e-13 * k0, th = std::max(te, 1e-12);
+    const double ild2 = ne / th + (z2n > 0 ? z2n : z * z * ni) / std::max(ti, 1e-12);            // omega_p^2 = n: lengths in 1 / k0
+    const double r = std::cbrt(3 * kre / std::max(ne, ni)), b = std::max(z * kre / (3 * th), lc / (2 * std::sqrt(3 * th)));
+    return std::max(2.0, 0.5 * std::log(1 + std::max(1 / ild2, r * r) / (b * b)));
+}
+double hybrid_spitzer_nu(double ne, double ni, double z, double te, double ti, double lambda0, double lnl_fixed, bool cap, double z2n) {
+    constexpr double RE_SI = 2.8179403262e-15, LCBAR_SI = 3.8615926796e-13;
     if (!(ne > 0) || !(ni > 0) || !(z > 0)) return 0;
     const double k0 = 2 * M_PI / lambda0, kre = k0 * RE_SI, th = std::max(te, 1e-12);
-    double lnl = lnl_fixed;
-    if (!(lnl > 0)) {                                  // NRL formulary, electron-ion (n_e in cm^-3, T_e in eV)
-        const double ncc = ne * 1.1148542e21 / (lambda0 * 1e6 * lambda0 * 1e6), T = th * MC2_EV;
-        lnl = T > 10 * z * z ? 24 - std::log(std::sqrt(ncc) / T) : 23 - std::log(std::sqrt(ncc) * z * std::pow(T, -1.5));
-        lnl = std::max(lnl, 2.0);
-    }
+    const double lnl = lnl_fixed > 0 ? lnl_fixed : hybrid_coulomb_log(ne, ni, z, te, ti, lambda0, z2n);
     const double nsp = std::sqrt(2 * M_PI) / (3 * M_PI) * z * ne * kre * lnl / std::pow(th, 1.5);
+    if (!cap) return nsp;
     // the cap v_e / r_a (code units: densities in k0^3 are n / (4 pi k0 r_e))
     const double nek = ne / (4 * M_PI * kre), nik = ni / (4 * M_PI * kre);
     const double vf = LCBAR_SI * k0 * std::cbrt(3 * M_PI * M_PI * nek), ve = std::sqrt(3 * th + vf * vf);
@@ -631,6 +649,221 @@ double hybrid_thermal_ionize(const std::vector<double>& S, const std::vector<dou
     return hybrid_ion_cum(ipc, ip, z) - c0;
 }
 
+// the electron-ion logarithm handed to the rates: fixed, MULTI-fs (from n_e, T_e, Z), or 0 = automatic
+static double ei_log(const HybridConfig& c, double lambda0, double ne, double z, double te) {
+    if (!c.log_multifs) return c.coulomb_log;
+    const double k0 = 2 * M_PI / lambda0;
+    return coll_log_multifs(ne, te, z, k0 * 2.8179403262e-15, k0 * 3.8615926796e-13);
+}
+
+// sum Z^2 n_i over the kinds at every marker, for the ion screening in the automatic lnL of spitzer (empty: one kind, or not needed)
+static std::vector<double> marker_z2n(const Domain& d, Comm& comm, const Host& H, Field& F, const HybridConfig& c, size_t nkinds) {
+    if (nkinds < 2 || !c.spitzer || c.lee_more || c.coulomb_log > 0 || c.log_multifs) return {};
+    std::vector<double> v(H.x.size());
+    for (size_t p = 0; p < v.size(); ++p) v[p] = H.zb[p] * H.zb[p] * H.w[p];
+    return marker_density(d, comm, H, F, &v);
+}
+
+namespace {
+// n_i and n_e at the markers (n_e: the electrons of all kinds)
+void marker_ne_ni(const Domain& d, Comm& comm, const Host& H, Field& F, size_t nkinds, std::vector<double>& ne, std::vector<double>& ni) {
+    ni = marker_density(d, comm, H, F);
+    ne.resize(ni.size());
+    if (nkinds > 1) {
+        for (size_t p = 0; p < ne.size(); ++p) ne[p] = H.zb[p] * H.w[p];
+        const std::vector<double> zw = ne;
+        ne = marker_density(d, comm, H, F, &zw);
+    } else
+        for (size_t p = 0; p < ne.size(); ++p) ne[p] = H.zb[p] * ni[p];
+}
+double t_over_tf(double ne, double te, double lambda0) {   // T_e / T_F
+    const double k0 = 2 * M_PI / lambda0, kre = k0 * 2.8179403262e-15;
+    const double vf = 3.8615926796e-13 * k0 * std::cbrt(3 * M_PI * M_PI * ne / (4 * M_PI * kre));
+    return te / (0.5 * vf * vf);
+}
+// 1 / tau_e, the momentum collision rate of the electrons with the ions of this marker: Braginskii's (capped as the medium's nu);
+// lee_more: with the degeneracy, without the factor A^alpha g_ee that the medium's nu contains; a given number: that number
+double marker_rate(const HybridConfig& c, double lambda0, double ne, double ni, double z, double te, double ti, double z2n) {
+    if (!c.spitzer) return c.nu;
+    if (!c.lee_more) return hybrid_spitzer_nu(ne, ni, z, te, ti, lambda0, ei_log(c, lambda0, ne, z, te), true, z2n);
+    return hybrid_lee_more_nu(ne, ni, z, te, ti, lambda0, ei_log(c, lambda0, ne, z, te)) * lee_more_sigma_factor(t_over_tf(ne, te, lambda0), z);
+}
+// the matrix of the heat solve: heat capacities c, conductances g of the faces to the next node along x, y, z
+struct HeatOp {
+    FV c, gx, gy, gz;
+    bool d3;
+    int nx, ny;
+    HD double diag(int i, int j, int k) const {
+        double s = c(i, j, k) + gx(i, j, k) + gx(i - 1, j, k) + gy(i, j, k) + gy(i, j - 1, k);
+        if (d3) s += gz(i, j, k) + gz(i, j, k - 1);
+        return s > 0 ? s : 1.0;
+    }
+};
+// out = sum over the faces of g (u_neighbour - u): the heat a node gains
+void heat_gain(const Domain& d, const HeatOp o, const FV u, const FV out) {
+    for_owned(d, [=] HD(int i, int j, int k) {
+        const double u0 = u(i, j, k);
+        double s = o.gx(i, j, k) * (u(i + 1, j, k) - u0) - o.gx(i - 1, j, k) * (u0 - u(i - 1, j, k)) +
+                   o.gy(i, j, k) * (u(i, j + 1, k) - u0) - o.gy(i, j - 1, k) * (u0 - u(i, j - 1, k));
+        if (o.d3) s += o.gz(i, j, k) * (u(i, j, k + 1) - u0) - o.gz(i, j, k - 1) * (u0 - u(i, j, k - 1));
+        out(i, j, k) = s;
+    });
+}
+// sum a b (/ diagonal) over all ranks
+double heat_dot(const Domain& d, Comm& comm, const HeatOp o, const FV a, const FV b, bool jac) {
+    double s = par_sum(d.owned(), [=] HD(long q) {
+        const int i = int(q % o.nx), j = int((q / o.nx) % o.ny), k = int(q / (long(o.nx) * o.ny));
+        return a(i, j, k) * b(i, j, k) / (jac ? o.diag(i, j, k) : 1.0);
+    });
+    comm.allreduce_sum(&s, 1);
+    return s;
+}
+}  // namespace
+
+// Electron-ion heat exchange inside every marker: 3/2 Z d T_e = -3/2 d T_i, d T_i / dt = 2 (m_e / M) Z (T_e - T_i) / tau_e. For a
+// fixed tau_e exact (T_e - T_i decays with 2 (1 + Z) / (M tau_e)); tau_e at the middle of the step. In a mixture tau_e of the
+// marker's own kind is ~ Z_p n_e (n_e of all kinds), so each kind gains at its rate Z_k^2 n_e / M_k.
+// The cap of the rate (mean free path >= r_a) acts on every electron, as in the binary collisions of the particles, not on the
+// thermal average as in the medium's nu and the conduction: slow electrons carry most of the exchange (decision 155).
+void Hybrid::exchange_heat(const Domain& d, Comm& comm, double dtm) {
+    Host H = get(*this);
+    std::vector<double> ne, ni;
+    marker_ne_ni(d, comm, H, sa, kinds.size(), ne, ni);
+    const std::vector<double> z2 = marker_z2n(d, comm, H, sa, cfg, kinds.size());
+    std::vector<double> nk = ni;                       // the ions of the marker's own kind
+    if (kinds.size() > 1) {
+        std::vector<double> v(nk.size());
+        for (size_t k = 0; k < kinds.size(); ++k) {
+            for (size_t p = 0; p < v.size(); ++p) v[p] = size_t(H.kd[p]) == k ? H.w[p] : 0.0;
+            const std::vector<double> n1 = marker_density(d, comm, H, sa, &v);
+            for (size_t p = 0; p < v.size(); ++p)
+                if (size_t(H.kd[p]) == k) nk[p] = n1[p];
+        }
+    }
+    double dq = 0;
+    for (size_t p = 0; p < H.x.size(); ++p) {
+        const double z = H.zb[p];
+        if (!(z > 0) || !(ne[p] > 0) || !(ni[p] > 0)) continue;
+        const double te = H.te[p], ti = H.ti[p], tm = (z * te + ti) / (z + 1);
+        auto rate = [&](double e, double i) {
+            return cfg.spitzer ? hybrid_exchange_nu(cfg.lee_more, ne[p], ni[p], nk[p], z, e, i, lambda0, ei_log(cfg, lambda0, ne[p], z, e), z2.empty() ? 0.0 : z2[p]) : cfg.nu;
+        };
+        auto after = [&](double nu, double t) { return tm + (te - tm) * std::exp(-2 * (1 + z) * nu / H.M[p] * t); };
+        const double th = after(rate(te, ti), 0.5 * dtm);
+        const double tn = after(rate(th, ti + z * (te - th)), dtm);
+        H.te[p] = tn;
+        H.ti[p] = ti + z * (te - tn);
+        dq += 1.5 * H.w[p] * z * (te - tn);
+    }
+    comm.allreduce_sum(&dq, 1);
+    ei_energy += dq;
+    put(*this, H);
+}
+
+// Electron heat conduction among the markers: 3/2 n_e dT/dt = div(kappa grad T), kappa = g(Z) n_e T tau_e / m_e, on the Jx nodes with
+// the quadratic weights S_i of the pressure. T_i the electron-weighted mean of the markers at node i, C_i = 3/2 sum Z w S_i its
+// heat capacity. One implicit (Euler) step with kappa and the flux limiter of the old T: (C + dt L) dT = -dt L T, symmetric
+// positive definite, conjugate gradients (Jacobi). The heat Q_i of each node is then the sum of its face fluxes at the
+// new T: it adds up to zero over the grid to round-off whatever the tolerance. Nodes without markers have no conductance: no heat
+// leaves the markers (the kinetic electrons exchange heat with them by collisions). A node that gains shares Q_i by electrons, one
+// that loses by the markers' electron heat: the sum is exact and no T_e becomes negative (Q_i > -C_i T_i, the maximum principle).
+void Hybrid::conduct_heat(const Domain& d, Comm& comm, double dtm) {
+    Host H = get(*this);
+    const size_t n = H.x.size();
+    std::vector<double> ne, ni;
+    marker_ne_ni(d, comm, H, sa, kinds.size(), ne, ni);
+    const std::vector<double> z2 = marker_z2n(d, comm, H, sa, cfg, kinds.size());
+    Field &C = sc[0], &T = sc[1], &K = sc[2], &X = sc[6], &R = sc[7], &P = sc[8], &A = sb;
+    std::vector<double> a[3];
+    for (auto& v : a) v.assign(sa.host().size(), 0.0);
+    std::vector<QNodes> qn(n);
+    for (size_t p = 0; p < n; ++p) {
+        const double r[3] = {H.x[p], H.y[p], H.z[p]}, z = H.zb[p], cw = 1.5 * z * H.w[p];
+        qnodes(d, r, qn[p]);
+        if (!(cw > 0)) continue;
+        double kap = 0;
+        const double nu = ne[p] > 0 && ni[p] > 0 && H.te[p] > 0 ? marker_rate(cfg, lambda0, ne[p], ni[p], z, H.te[p], H.ti[p], z2.empty() ? 0.0 : z2[p]) : 0.0;
+        if (nu > 0) kap = (cfg.lee_more ? lee_more_kappa_factor(t_over_tf(ne[p], H.te[p], lambda0), z) : heat_conduction_factor(z)) * ne[p] * H.te[p] / nu;
+        qeach(d, sa, qn[p], [&](size_t ix, double S, const double*) {
+            a[0][ix] += cw * S; a[1][ix] += cw * S * H.te[p]; a[2][ix] += cw * S * kap;
+        });
+    }
+    Field* dst[3] = {&C, &T, &K};
+    for (int c = 0; c < 3; ++c) {                      // owned nodes only: a guard outside an open boundary stays 0
+        sa.upload(a[c]);
+        comm.add_guards(d, {&sa});
+        dst[c]->fill(0);
+        const FV S = sa.view(), D = dst[c]->view(), CV = C.view();
+        if (c == 0) for_owned(d, [=] HD(int i, int j, int k) { D(i, j, k) = S(i, j, k) > 1e-300 ? S(i, j, k) : 0.0; });
+        else for_owned(d, [=] HD(int i, int j, int k) { D(i, j, k) = CV(i, j, k) > 0 ? S(i, j, k) / CV(i, j, k) : 0.0; });
+    }
+    comm.exchange(d, {&C, &T, &K});
+    const int na = d.flat ? 2 : 3;
+    const double dV = d.cell_volume(), fl = cfg.flux_limit;
+    const FV c = C.view(), t = T.view(), kp = K.view();
+    for (int ax = 0; ax < 3; ++ax) sc[3 + ax].fill(0);
+    for (int ax = 0; ax < na; ++ax) {                  // the conductance dt kappa dV / h^2 of the face to the next node along ax
+        const FV G = sc[3 + ax].view();
+        const int di = ax == 0, dj = ax == 1, dk = ax == 2;
+        const double h = d.h[ax], g0 = dtm * dV / (h * h);
+        for_owned(d, [=] HD(int i, int j, int k) {
+            const double c0 = c(i, j, k), c1 = c(i + di, j + dj, k + dk);
+            double g = 0;
+            if (c0 > 0 && c1 > 0) {
+                const double t0 = t(i, j, k), t1 = t(i + di, j + dj, k + dk), kf = 0.5 * (kp(i, j, k) + kp(i + di, j + dj, k + dk));
+                const double tf = 0.5 * (t0 + t1), nf = 0.5 * (c0 + c1) / (1.5 * dV);
+                double lim = 1;
+                if (fl > 0 && tf > 0) lim = 1 / (1 + kf * fabs(t1 - t0) / h / (fl * nf * tf * sqrt(tf)));
+                g = g0 * kf * lim;
+            }
+            G(i, j, k) = g;
+        });
+    }
+    comm.exchange(d, {&sc[3], &sc[4], &sc[5]});
+    const FV gx = sc[3].view(), gy = sc[4].view(), gz = sc[5].view(), x = X.view(), r = R.view(), p_ = P.view(), ap = A.view();
+    const HeatOp op{c, gx, gy, gz, !d.flat, d.n[0], d.n[1]};
+    X.fill(0); P.fill(0);
+    heat_gain(d, op, t, r);                                      // the residual of dT = 0
+    for_owned(d, [=] HD(int i, int j, int k) { p_(i, j, k) = r(i, j, k) / op.diag(i, j, k); });
+    double g0 = heat_dot(d, comm, op, r, r, true), gn = g0;
+    cond_iter = 0;
+    while (gn > 1e-20 * g0 && gn > 0 && cond_iter < 2000) {
+        comm.exchange(d, {&P});
+        heat_gain(d, op, p_, ap);
+        for_owned(d, [=] HD(int i, int j, int k) { ap(i, j, k) = c(i, j, k) * p_(i, j, k) - ap(i, j, k); });
+        const double pa = heat_dot(d, comm, op, p_, ap, false);
+        if (!(pa > 0)) break;
+        const double al = gn / pa;
+        for_owned(d, [=] HD(int i, int j, int k) { x(i, j, k) += al * p_(i, j, k); r(i, j, k) -= al * ap(i, j, k); });
+        const double g1 = heat_dot(d, comm, op, r, r, true), be = g1 / gn;
+        for_owned(d, [=] HD(int i, int j, int k) { p_(i, j, k) = r(i, j, k) / op.diag(i, j, k) + be * p_(i, j, k); });
+        gn = g1;
+        ++cond_iter;
+    }
+    if (gn > 1e-12 * g0) throw std::runtime_error("hybrid.heat_conduction: the heat solve did not converge");
+    for_owned(d, [=] HD(int i, int j, int k) { x(i, j, k) += t(i, j, k); });
+    comm.exchange(d, {&X});
+    A.fill(0);
+    heat_gain(d, op, x, ap);                                      // Q_i, the face fluxes at the new T
+    comm.exchange(d, {&A});
+    const int nx = d.n[0], ny = d.n[1];
+    double mv = 0.5 * par_sum(d.owned(), [=] HD(long q) { return fabs(ap(int(q % nx), int((q / nx) % ny), int(q / (long(nx) * ny)))); });
+    comm.allreduce_sum(&mv, 1);
+    cond_energy += mv;
+    const std::vector<double> Q = A.host(), Ch = C.host(), Th = T.host();
+    for (size_t p = 0; p < n; ++p) {
+        if (!(H.zb[p] > 0)) continue;
+        double add = 0, mul = 0;
+        qeach(d, sa, qn[p], [&](size_t ix, double S, const double*) {
+            if (!(Ch[ix] > 0)) return;
+            if (Q[ix] < 0 && Th[ix] > 0) mul += S * std::max(-1.0, Q[ix] / (Ch[ix] * Th[ix]));
+            else add += S * Q[ix] / Ch[ix];
+        });
+        H.te[p] = std::max(0.0, H.te[p] * (1 + mul) + add);
+    }
+    put(*this, H);
+}
+
 double Hybrid::deposit_medium(const Domain& d, Comm& comm, Medium& M) {
     double k0 = M.energy(d);
     const Host H = get(*this);
@@ -644,14 +877,14 @@ double Hybrid::deposit_medium(const Domain& d, Comm& comm, Medium& M) {
             // a node, sum Z_p w_p nu_p / sum Z w, is then n_e sum Z^2 n / sum Z n = sum_k Z_k^2 n_k, Braginskii's mixture sum
             std::vector<double> zw(H.x.size());
             for (size_t p = 0; p < zw.size(); ++p) zw[p] = H.zb[p] * H.w[p];
-            const std::vector<double> ne = marker_density(d, comm, H, sa, &zw);
+            const std::vector<double> ne = marker_density(d, comm, H, sa, &zw), z2 = marker_z2n(d, comm, H, sa, cfg, kinds.size());
             for (size_t p = 0; p < nup.size(); ++p)   // lee_more (decision 143): degeneracy from the n_e of the mixture
-                nup[p] = cfg.lee_more ? hybrid_lee_more_nu(ne[p], ns[p], H.zb[p], H.te[p], H.ti[p], lambda0, cfg.coulomb_log)
-                                      : hybrid_spitzer_nu(ne[p], ns[p], H.zb[p], H.te[p], lambda0, cfg.coulomb_log);
+                nup[p] = cfg.lee_more ? hybrid_lee_more_nu(ne[p], ns[p], H.zb[p], H.te[p], H.ti[p], lambda0, ei_log(cfg, lambda0, ne[p], H.zb[p], H.te[p]))
+                                      : hybrid_spitzer_nu(ne[p], ns[p], H.zb[p], H.te[p], H.ti[p], lambda0, ei_log(cfg, lambda0, ne[p], H.zb[p], H.te[p]), true, z2.empty() ? 0.0 : z2[p]);
         } else
             for (size_t p = 0; p < nup.size(); ++p)
-                nup[p] = cfg.lee_more ? hybrid_lee_more_nu(H.zb[p] * ns[p], ns[p], H.zb[p], H.te[p], H.ti[p], lambda0, cfg.coulomb_log)
-                                      : hybrid_spitzer_nu(H.zb[p] * ns[p], ns[p], H.zb[p], H.te[p], lambda0, cfg.coulomb_log);
+                nup[p] = cfg.lee_more ? hybrid_lee_more_nu(H.zb[p] * ns[p], ns[p], H.zb[p], H.te[p], H.ti[p], lambda0, ei_log(cfg, lambda0, H.zb[p] * ns[p], H.zb[p], H.te[p]))
+                                      : hybrid_spitzer_nu(H.zb[p] * ns[p], ns[p], H.zb[p], H.te[p], H.ti[p], lambda0, ei_log(cfg, lambda0, H.zb[p] * ns[p], H.zb[p], H.te[p]));
     }
     if (jpend) {                                       // motional_current = markers: J = jr + the current of the markers at their new positions
         for (int c = 0; c < 3; ++c) {
@@ -757,7 +990,8 @@ void Hybrid::accumulate(const Domain& d, Comm& comm, Medium& M, Fields& F) {
             comm.exchange(d, {&M.mm[0], &M.mm[1], &M.mm[2]});
             const FV G0 = sc[3].view(), G1 = sc[4].view(), G2 = sc[5].view();
             const FV M0 = M.mm[0].view(), M1 = M.mm[1].view(), M2 = M.mm[2].view();
-            const bool flat = d.flat;
+            const bool flat = d.flat, sq = M.qs.size() > 0;   // decision 157: the electrons exchanged with the particles
+            const FV QS = sq ? M.qs.view() : P0;
             for_owned(d, [=] HD(int i, int j, int k) {
                 double rho = -(P0(i + 1, j, k) - P0(i, j, k)) * ix - (P1(i, j, k) - P1(i, j - 1, k)) * iy;
                 double ms = M0(i, j, k) + M0(i + 1, j, k) + M1(i, j - 1, k) + M1(i, j, k);
@@ -765,6 +999,7 @@ void Hybrid::accumulate(const Domain& d, Comm& comm, Medium& M, Fields& F) {
                     rho -= (P2(i, j, k) - P2(i, j, k - 1)) * iz;
                     ms += M2(i, j, k - 1) + M2(i, j, k);
                 }
+                if (sq) rho += QS(i, j, k);
                 const double q = ms > 0 ? D * rho / ms : 0.0;
                 G0(i, j, k) = q * E0(i, j, k); G1(i, j, k) = q * E1(i, j, k); G2(i, j, k) = q * E2(i, j, k);
             });
@@ -833,7 +1068,7 @@ void Hybrid::accumulate(const Domain& d, Comm& comm, Medium& M, Fields& F) {
 
 void hybrid_collide(const HybridBg& b, size_t n, double* ux, double* uy, double* uz, const double* w, const double* q, double m,
                     double dt, double coulomb_log, double lambda0, unsigned long long seed, double dP[2][3], double dE[2],
-                    HybridImpact* imp) {
+                    HybridImpact* imp, double lnl_ei) {
     constexpr double RE_SI = 2.8179403262e-15, LCBAR_SI = 3.8615926796e-13;   // as collisions.cpp
     const double k0 = 2 * M_PI / lambda0;
     CollParams P;
@@ -870,6 +1105,7 @@ void hybrid_collide(const HybridBg& b, size_t n, double* ux, double* uy, double*
             double u2[3];
             for (int a = 0; a < 3; ++a) u2[a] = gb * b.v[a] + th * g(rng);
             const double c2 = std::cbrt(nn[s]), U1 = un(rng), U2 = un(rng);
+            P.lnL = s == 1 && lnl_ei > 0 && m == 1 && q[p] == -1 ? lnl_ei : coulomb_log;
             double lnL;
             const double g0 = std::sqrt(1 + u1[0] * u1[0] + u1[1] * u1[1] + u1[2] * u1[2]);
             const double sv = coll_pair(u1, u2, m, mm[s], q[p], qq[s], dt * nn[s], n1_23, c2 * c2, d2, P, U1, U2, true, false, lnL);
@@ -1014,7 +1250,7 @@ void Hybrid::advance(const Domain& d, Comm& comm, Medium& M, const std::vector<S
                     HybridImpact hi;
                     if (cfg.ionization) { hi.cs = K.imp_cs.data(); hi.te = K.imp_te.data(); hi.le = K.imp_le.data(); hi.ip = K.ip.data(); hi.zmax = K.zmax; }
                     hybrid_collide(bg, e - a, ux.data(), uy.data(), uz.data(), ww.data(), qq.data(), sp.m, Dh, cfg.coulomb_log, lambda0, sd, dP, dE,
-                                   cfg.ionization ? &hi : nullptr);
+                                   cfg.ionization ? &hi : nullptr, cfg.log_multifs ? ei_log(cfg, lambda0, bg.ne, bg.zb, bg.te) : 0.0);
                     if (cfg.ionization) { cN[ck] += hi.dN; cQ[c] += hi.dE; for (int k = 0; k < 3; ++k) cPi[3 * c + k] += hi.dP[k]; }
                     for (int s = 0; s < 2; ++s) {
                         for (int k = 0; k < 3; ++k) cP[6 * c + 3 * s + k] += dP[s][k];
@@ -1134,6 +1370,11 @@ void Hybrid::advance(const Domain& d, Comm& comm, Medium& M, const std::vector<S
                 mk.set(sje[c], u);
             }
     }
+    if (cfg.ei_exchange) {                             // before the kinds share their temperatures
+        put(*this, H);
+        exchange_heat(d, comm, Dh);
+        H.te = mk.get(ste); H.ti = mk.get(sti);
+    }
     if (kinds.size() > 1 && cfg.equilibrate) {
         // decision 140: in each cell (nearest cell) the kinds reach one mean T_e (electron-weighted, sum Z w T_e kept) and one mean
         // T_i (ion-weighted, sum w T_i kept): e-e exchange is fast, and so is i-i in the dense plasma the markers stand for (a
@@ -1171,6 +1412,11 @@ void Hybrid::advance(const Domain& d, Comm& comm, Medium& M, const std::vector<S
         }
         comm.allreduce_sum(&de, 1);
         equil_energy += 0.5 * de;                      // the energy moved between markers (diagnostics)
+    }
+    if (cfg.conduction) {
+        put(*this, H);
+        conduct_heat(d, comm, Dh);
+        H.te = mk.get(ste);
     }
     std::vector<double> dv[3], dq(n, 0.0);
     for (int a = 0; a < 3; ++a) dv[a].assign(n, 0.0);
@@ -1326,6 +1572,7 @@ void Hybrid::advance(const Domain& d, Comm& comm, Medium& M, const std::vector<S
                 for (size_t p = 0; p < G2.x.size(); ++p) G2.nl[p] = n2[p];
                 put(*this, G2);
             }
+            if (cfg.electron_return && order > 0) return_electrons(d, comm, M, *(*pic)[size_t(pic_e)], step, Dh);
         }
     }
     wp2max = deposit_medium(d, comm, M);
@@ -1475,6 +1722,256 @@ size_t Hybrid::to_particles(const Domain& d, Comm& comm, Species& e, const std::
     return nc;
 }
 
+// Electrons between the medium and the particles (decision 157). Kinetic electrons that enter the dense plasma are neutralized by a
+// return current of the medium; its electrons flow to the front of the medium and, without this exchange, stay there as a charge
+// at rest (-div P < 0) that neutralizes the ions of the particles but has no temperature, pressure or collisions.
+// Which nodes: rho = <-div P> over one laser period (the oscillating surface charge of the laser averages out) + led, the
+// electrons already exchanged at this node counted at the nearest node; the smooth deposit of the particles would leave a
+// remainder at the node that is emitted again and again.
+//   out: rho < 0 where the markers have less than return_density of electrons (or none at a neighbouring current node). Pairs of
+//        total weight wr = return_density dV / (markers per cell); one standard deviation of the noise of the particles, wr
+//        sqrt(markers per cell), is left where there are markers, so that noise is not turned into a steady exchange.
+//        The energy comes from the markers around the node by their electron heat (linear weights, twice smoothed: two to three
+//        cells), at most half of it. The pair has no net momentum.
+//   in:  rho > 0 in cells with at least return_density of marker electrons: PIC electrons below 3/2 T_e in the frame of the markers.
+//        The charge of a node goes half to each of its cells in y (and z), so every electron belongs to one cell of one rank.
+// qs takes minus the deposited charge of the electrons out and plus that of the electrons in: the total charge does not change.
+bool Hybrid::return_electrons(const Domain& d, Comm& comm, Medium& M, Species& e, long step, double dtm, bool now) {
+    if (qm.size() == 0) {
+        qm.resize(d); qm.fill(0);
+        M.qs.resize(d); M.qs.fill(0);
+        led.assign(qm.host().size(), 0.0);
+        tqm = 0; nqm = 0;
+    }
+    comm.exchange(d, {&M.P[0], &M.P[1], &M.P[2]});
+    {
+        const FV P0 = M.P[0].view(), P1 = M.P[1].view(), P2 = M.P[2].view(), R = qm.view();
+        const double ix = 1.0 / d.h[0], iy = 1.0 / d.h[1], iz = 1.0 / d.h[2];
+        const bool flat = d.flat;
+        for_owned(d, [=] HD(int i, int j, int k) {
+            double rho = -(P0(i + 1, j, k) - P0(i, j, k)) * ix - (P1(i, j, k) - P1(i, j - 1, k)) * iy;
+            if (!flat) rho -= (P2(i, j, k) - P2(i, j, k - 1)) * iz;
+            R(i, j, k) += rho;
+        });
+    }
+    tqm += dtm; ++nqm;
+    if (!now && tqm < 2 * M_PI) return false;          // one period of the laser (time in 1 / omega0)
+    const double dV = d.cell_volume(), iv = 1.0 / dV, thr = cfg.return_density;
+    const int npc = std::max(1, cfg.ppc[0] * cfg.ppc[1] * (d.flat ? 1 : cfg.ppc[2]));
+    const double wr = thr * dV / npc, noise = wr * std::sqrt(double(npc));
+    Host H = get(*this);
+    const size_t n = H.x.size();
+    std::vector<double> rho = qm.host();
+    for (double& v : rho) v /= nqm;
+    // the markers' electrons and their heat 3/2 Z w T_e at the charge positions; smoothed for the payment
+    deposit(d, comm, H, 3, sa, [&](size_t p) { return H.zb[p] * H.w[p]; });
+    deposit(d, comm, H, 3, sb, [&](size_t p) { return 1.5 * H.zb[p] * H.w[p] * H.te[p]; });
+    const std::vector<double> ne = sa.host();
+    const int na = d.flat ? 2 : 3;
+    auto smooth = [&](Field& F) {                      // (1, 2, 1) / 4 twice along every axis: symmetric, so also its own adjoint
+        for (int pass = 0; pass < 2; ++pass)
+            for (int a = 0; a < na; ++a) {
+                const std::vector<double> v = F.host();
+                std::vector<double> o(v.size(), 0.0);
+                const int di = a == 0, dj = a == 1, dk = a == 2;
+                for (int k = 0; k < (d.flat ? 1 : d.n[2]); ++k)
+                    for (int j = 0; j < d.n[1]; ++j)
+                        for (int i = 0; i < d.n[0]; ++i)
+                            o[F.idx(i, j, k)] = 0.5 * v[F.idx(i, j, k)] + 0.25 * (v[F.idx(i - di, j - dj, k - dk)] + v[F.idx(i + di, j + dj, k + dk)]);
+                F.upload(o);
+                comm.exchange(d, {&F});
+            }
+    };
+    smooth(sa); smooth(sb);
+    const std::vector<double> ns = sa.host(), hs = sb.host();
+    comm.exchange(d, {&M.wp2[0], &M.wp2[1], &M.wp2[2]});
+    const std::vector<double> w0 = M.wp2[0].host(), w1 = M.wp2[1].host(), w2 = M.wp2[2].host();
+    double loc[5] = {0, 0, 0, 0, 0};                   // sum w out, in; energy out, in; left at the front
+    std::vector<double> he[Species::NC], pay(rho.size(), 0.0);
+    std::vector<long long> ide;
+    for (int k = 0; k < (d.flat ? 1 : d.n[2]); ++k)
+        for (int j = 0; j < d.n[1]; ++j)
+            for (int i = 0; i < d.n[0]; ++i) {
+                const size_t ix = sa.idx(i, j, k);
+                bool edge = ne[ix] * iv < thr || w0[ix] == 0 || w0[sa.idx(i + 1, j, k)] == 0 || w1[ix] == 0 || w1[sa.idx(i, j - 1, k)] == 0;
+                if (!d.flat) edge = edge || w2[ix] == 0 || w2[sa.idx(i, j, k - 1)] == 0;
+                const double q = -(rho[ix] + led[ix]) * dV;    // electrons (sum w) at rest on this node
+                if (!edge || !(q > 0)) continue;
+                const long np = long(std::floor((q - (ne[ix] > 0 ? noise : 0.0)) / wr));
+                if (np > 0) {
+                    const long gi = d.off[0] + i, gj = d.off[1] + j, gk = d.off[2] + k;
+                    const unsigned long long key = mix64(seed ^ mix64(0x72657475ULL + 64ULL * (step + 1000003ULL * (gi + 1000003ULL * (gj + 1000003ULL * gk)))));
+                    std::mt19937_64 g(key);
+                    std::uniform_real_distribution<double> U(0.0, 1.0);
+                    std::normal_distribution<double> G(0.0, 1.0);
+                    const double T = ns[ix] > 0 ? std::min(hs[ix] / (1.5 * ns[ix]), 0.25 * hs[ix] / (np * wr)) : 0.0;
+                    std::vector<double> s(size_t(3 * np));
+                    double E = 0;
+                    auto energy = [&]() {
+                        E = 0;
+                        for (long t = 0; t < np; ++t) {
+                            const double u2 = s[3 * t] * s[3 * t] + s[3 * t + 1] * s[3 * t + 1] + s[3 * t + 2] * s[3 * t + 2];
+                            E += wr * e.m * u2 / (std::sqrt(1 + u2) + 1);   // gamma - 1
+                        }
+                    };
+                    const double st = std::sqrt(T / e.m);
+                    for (double& v : s) v = st * G(g);
+                    energy();
+                    if (E > 0.5 * hs[ix]) {            // (gamma - 1 grows at most as u^2: the energy stays below the half)
+                        const double f = std::sqrt(0.5 * hs[ix] / E);
+                        for (double& v : s) v *= f;
+                        energy();
+                    }
+                    pay[ix] = E > 0 ? E / hs[ix] : 0.0;
+                    for (long t = 0; t < np; ++t) {
+                        const double x = d.lo(0) + (i + U(g)) * d.h[0], y = d.lo(1) + (j - 0.5 + U(g)) * d.h[1];
+                        const double z = d.lo(2) + (d.flat ? 0.5 : k - 0.5 + U(g)) * d.h[2];
+                        for (int sg = -1; sg <= 1; sg += 2) {
+                            const double v[Species::NC] = {x, y, z, sg * s[3 * t], sg * s[3 * t + 1], sg * s[3 * t + 2], 0.5 * wr};
+                            for (int r = 0; r < Species::NC; ++r) he[r].push_back(v[r]);
+                            ide.push_back((long long)(mix64(key ^ mix64(0x1dULL + 2ULL * t + (sg > 0))) | 1ULL));
+                        }
+                    }
+                    led[ix] += np * wr * iv;
+                    loc[0] += np * wr; loc[2] += E;
+                }
+                loc[4] += q - std::max(0L, np) * wr;
+            }
+    // the markers pay: each loses the fraction sum_node S (smoothed pay) of its electron heat; the sum over the markers is the energy out
+    sa.upload(pay);
+    comm.exchange(d, {&sa});
+    smooth(sa);
+    {
+        const std::vector<double> f = sa.host();
+        double paid = 0;
+        for (size_t p = 0; p < n; ++p) {
+            const double r[3] = {H.x[p], H.y[p], H.z[p]};
+            Nodes N;
+            nodes(d, 3, r, N);
+            double s = 0;
+            each(N, d.flat, [&](int i, int j, int k, double w) { s += w * f[sa.idx(i, j, k)]; });
+            paid += 1.5 * H.zb[p] * H.w[p] * H.te[p] * s;
+            H.te[p] *= 1 - s;
+        }
+        loc[2] = paid;                                 // what the markers gave (= the energy of the new electrons to round-off)
+    }
+    // in: the PIC electrons that have cooled inside the dense plasma
+    std::vector<int> perm, gone;
+    std::vector<double> ab[Species::NC];
+    std::vector<double> dl(led.size(), 0.0);
+    {
+        std::vector<double> bud(rho.size());
+        for (size_t q = 0; q < bud.size(); ++q) bud[q] = std::max(0.0, rho[q] + led[q]);
+        sb.upload(bud);
+        comm.exchange(d, {&sb});
+        bud = sb.host();
+        const int nx = d.n[0], ny = d.n[1], nz = d.flat ? 1 : d.n[2], sub = d.flat ? 2 : 4;   // the parts of a cell (halves in y, z)
+        const size_t nc = size_t(nx) * ny * nz;
+        auto cell = [&](double x, double y, double z, int& part, int c[3]) -> long {
+            const double fy = (y - d.lo(1)) / d.h[1], fz = (z - d.lo(2)) / d.h[2];
+            const int i = int(std::floor((x - d.lo(0)) / d.h[0])), j = int(std::floor(fy)), k = d.flat ? 0 : int(std::floor(fz));
+            if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) return -1;
+            const int hy = fy - j >= 0.5, hz = !d.flat && fz - k >= 0.5;
+            part = hy + 2 * hz;
+            c[0] = i; c[1] = j + hy; c[2] = k + hz;    // the nearest charge node
+            return long(i) + long(nx) * (j + long(ny) * k);
+        };
+        std::vector<double> sz(nc, 0.0), szt(nc, 0.0), sm(nc, 0.0), smv(3 * nc, 0.0), cP(3 * nc, 0.0), cE(nc, 0.0);
+        std::vector<long> mc(n);
+        int part, c[3];
+        for (size_t p = 0; p < n; ++p) {
+            const long q = mc[p] = cell(H.x[p], H.y[p], H.z[p], part, c);
+            if (q < 0) continue;
+            const double ze = H.zb[p] * H.w[p], m = H.w[p] * (H.M[p] + H.zb[p]);
+            sz[q] += ze; szt[q] += ze * H.te[p]; sm[q] += m;
+            smv[3 * q] += m * H.vx[p]; smv[3 * q + 1] += m * H.vy[p]; smv[3 * q + 2] += m * H.vz[p];
+        }
+        const size_t np = e.size();
+        const std::vector<double> X = e.get(Species::X), Y = e.get(Species::Y), Z = e.get(Species::Z), W = e.get(Species::W);
+        const std::vector<double> UX = e.get(Species::UX), UY = e.get(Species::UY), UZ = e.get(Species::UZ);
+        std::vector<long long> id;
+        if (e.slot("id") >= 0) { assign_ids(e, pic_e); id = e.get_as<long long>(e.slot("id")); }
+        struct Cand { long key; unsigned long long h; int p; size_t node; };
+        std::vector<Cand> cand;
+        for (size_t p = 0; p < np; ++p) {
+            const long q = cell(X[p], Y[p], Z[p], part, c);
+            if (q < 0 || !(sz[q] * iv >= thr)) continue;
+            const size_t node = sb.idx(c[0], c[1], c[2]);
+            if (!(bud[node] > 0)) continue;
+            const double u[3] = {UX[p] - smv[3 * q] / sm[q], UY[p] - smv[3 * q + 1] / sm[q], UZ[p] - smv[3 * q + 2] / sm[q]};
+            const double u2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+            if (e.m * u2 / (std::sqrt(1 + u2) + 1) > 1.5 * szt[q] / sz[q]) continue;
+            cand.push_back({q * sub + part, mix64((unsigned long long)(id.empty() ? (long long)p : id[p]) ^ mix64((unsigned long long)step)), int(p), node});
+        }
+        std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.key != b.key ? a.key < b.key : a.h != b.h ? a.h < b.h : a.p < b.p; });
+        std::vector<char> out(np, 0);
+        long key = -1;
+        double left = 0;
+        for (const Cand& a : cand) {
+            if (a.key != key) { key = a.key; left = bud[a.node] * dV / sub; }
+            const size_t p = size_t(a.p), q = size_t(a.key / sub);
+            if (W[p] > left) continue;
+            left -= W[p];
+            out[p] = 1;
+            const double u2 = UX[p] * UX[p] + UY[p] * UY[p] + UZ[p] * UZ[p], en = W[p] * e.m * u2 / (std::sqrt(1 + u2) + 1);
+            cP[3 * q] += W[p] * e.m * UX[p]; cP[3 * q + 1] += W[p] * e.m * UY[p]; cP[3 * q + 2] += W[p] * e.m * UZ[p];
+            cE[q] += en;
+            dl[a.node] -= W[p] * iv;
+            loc[1] += W[p]; loc[3] += en;
+            const double v[Species::NC] = {X[p], Y[p], Z[p], UX[p], UY[p], UZ[p], -W[p]};
+            for (int r = 0; r < Species::NC; ++r) ab[r].push_back(v[r]);
+        }
+        for (size_t p = 0; p < np; ++p) (out[p] ? gone : perm).push_back(int(p));
+        for (size_t p = 0; p < n; ++p) {
+            const long q = mc[p];
+            if (q < 0 || !(cE[q] > 0)) continue;
+            double vp = 0, p2 = 0;
+            for (int a = 0; a < 3; ++a) { vp += smv[3 * q + a] / sm[q] * cP[3 * q + a]; p2 += cP[3 * q + a] * cP[3 * q + a]; }
+            H.te[p] += (cE[q] - vp - p2 / (2 * sm[q])) / (1.5 * sz[q]);
+            H.vx[p] += cP[3 * q] / sm[q]; H.vy[p] += cP[3 * q + 1] / sm[q]; H.vz[p] += cP[3 * q + 2] / sm[q];
+        }
+        sb.upload(dl);
+        comm.add_guards(d, {&sb});
+        dl = sb.host();
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) led[sb.idx(i, j, k)] += dl[sb.idx(i, j, k)];
+    }
+    put(*this, H);
+    // the charge that moved between the particles and the medium, with the deposit of the run
+    Species mv;
+    mv.q = e.q; mv.m = e.m;
+    mv.append(he);
+    mv.append(ab);
+    rm.fill(0);
+    if (mv.size() > 0) deposit_rho(mv, rm, d, order);
+    comm.add_guards(d, {&rm});
+    {
+        const FV Q = M.qs.view(), R = rm.view();
+        for_owned(d, [=] HD(int i, int j, int k) { Q(i, j, k) -= R(i, j, k); });
+    }
+    if (!gone.empty()) {
+        const size_t left = perm.size();
+        perm.insert(perm.end(), gone.begin(), gone.end());
+        e.permute(perm);
+        e.resize(left);
+    }
+    if (!ide.empty()) {
+        const size_t first = e.size();
+        e.append(he);
+        if (const int sl = e.slot("id"); sl >= 0) {
+            std::vector<long long> id = e.get_as<long long>(sl);
+            for (size_t q = 0; q < ide.size(); ++q) id[first + q] = ide[q];
+            e.set_as<long long>(sl, id);
+        }
+    }
+    comm.allreduce_sum(loc, 5);
+    ret_out += loc[0]; ret_in += loc[1]; ret_eout += loc[2]; ret_ein += loc[3]; ret_left = loc[4];
+    qm.fill(0);
+    tqm = 0; nqm = 0;
+    return true;
+}
+
 namespace {
 class HybridOp : public Operator {
 public:
@@ -1482,6 +1979,7 @@ public:
     Stage stage() const override { return Stage::Migrate; }
     void apply(Simulation& s) override {
         Hybrid& H = *s.hybrid;
+        if (s.held) return;                            // held start: the markers rest and are not heated (held_start.cpp)
         H.accumulate(s.dom, s.comm, *s.medium, *s.fields);
         if (H.nacc >= H.cfg.every) {
             std::vector<Species*> pic;
@@ -1519,16 +2017,17 @@ void hybrid_diagnostics(Simulation& s, bool root, double wtot) {
                                      "W_field+W_kin+K_medium+kinetic+thermal+pending_heat+rebuild+ionization_energy  marker_steps  collision_px  collision_py  collision_pz  collision_energy  collision_deficit  "
                                      "converted  converted_ions  converted_energy  conversion_error  force_work  pressure_work  lost_px  lost_py  lost_pz  "
                                      "impulse_px  impulse_py  impulse_pz  ionizations  ionizations_pic  ionization_energy  ionization_deficit  recombinations  equilibration  "
-                                     "max_vd_cs  max_vd_vte  max_hall  frac_vd_cs  frac_vd_vte  frac_hall\n");
+                                     "max_vd_cs  max_vd_vte  max_hall  frac_vd_cs  frac_vd_vte  frac_hall  ei_heat  conducted_heat  electrons_out  electrons_in  electrons_out_energy  electrons_in_energy  electrons_left\n");
     }
     const double pend = s.medium->dissipated - H.heat;
     s.energy_all = wtot + K + v[0] + v[1] + pend + H.rebuild + H.ion_energy;
     std::fprintf(s.hybrid_f, "%ld %.6e %.0f %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %ld %.12e %.12e %.12e %.12e %.12e %.0f %.12e %.12e %.12e"
-                             " %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.6e %.6e %.6e %.6e %.6e %.6e\n", s.istep, s.t, v[5], v[0], v[1], H.heat,
+                             " %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.6e %.6e %.6e %.6e %.6e %.6e %.12e %.12e %.12e %.12e %.12e %.12e %.6e\n", s.istep, s.t, v[5], v[0], v[1], H.heat,
                  H.rebuild, v[2], v[3], v[4], wtot + K + v[0] + v[1] + pend + H.rebuild + H.ion_energy, H.msteps, H.coll_impulse[0], H.coll_impulse[1],
                  H.coll_impulse[2], H.coll_energy, H.coll_deficit, H.conv_count, H.conv_weight, H.conv_energy, H.conv_error,
                  H.work_force, H.work_pressure, H.lost[0], H.lost[1], H.lost[2], H.impulse[0], H.impulse[1], H.impulse[2],
-                 H.ion_count, H.ion_count_pic, H.ion_energy, H.ion_deficit, H.rec_count, H.equil_energy, rg[0], rg[1], rg[2], rg[3], rg[4], rg[5]);
+                 H.ion_count, H.ion_count_pic, H.ion_energy, H.ion_deficit, H.rec_count, H.equil_energy, rg[0], rg[1], rg[2], rg[3], rg[4], rg[5],
+                 H.ei_energy, H.cond_energy, H.ret_out, H.ret_in, H.ret_eout, H.ret_ein, H.ret_left);
     std::fflush(s.hybrid_f);
 }
 

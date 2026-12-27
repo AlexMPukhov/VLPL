@@ -471,7 +471,7 @@ static void cart2d_filter_fallback(Comm& comm) {
 //         bound of the transient growth per mode of the capped closure (research/o5/stab_limit.py: ||G^n|| <= 2.15 for every
 //         dy; without the cap 6.5 at dy = dx/5 and 12.6 at dx/10, decision 77);
 //     the Gauss law and div B with plasma: C2 (cart2d_plasma) runs iRIP with both closures.
-static void cart2d_o5(Comm& comm) {
+static void cart2d_o5(Comm& comm, bool sixth) {
     if (comm.size > 1) return;                       // a box of one rank (want 1 x 1 x 1)
     double worst = 0, wdt = 0, pred = 0, gain = 0;
     for (double ry : {0.25, 3.2})
@@ -479,7 +479,7 @@ static void cart2d_o5(Comm& comm) {
             const double hx = 0.5, hy = ry * hx;
             Domain d = flat_box(comm, 10, 8, hx, hy, 0.4, Solver::IRip);
             Fields f(d);
-            f.o5 = true;
+            f.o5 = true; f.order6 = sixth;
             const int mx = c == 1 ? 3 : 1, my = c == 2 ? 0 : (c == 1 ? 2 : 1);
             const double kx = 2 * M_PI * mx / (d.N[0] * d.h[0]), ky = 2 * M_PI * my / (d.N[1] * d.h[1]);
             for (Field* F : c == 1 ? std::vector<Field*>{&f.bx, &f.ez} : std::vector<Field*>{&f.ey, &f.ex, &f.by}) {
@@ -491,7 +491,11 @@ static void cart2d_o5(Comm& comm) {
             comm.exchange(d, {&f.ex, &f.ey, &f.ez, &f.bx, &f.by, &f.bz});
             const double D = d.h[0], sy = std::sin(ky * d.h[1] / 2), lam = 4 * sy * sy / (d.h[1] * d.h[1]);
             const double tx = std::tan(kx * D / 2), sx = std::sin(kx * D / 2);
-            const double g = (1 + 4.0 / 3 * sx * sx) * (1 + 2.0 / 3 * std::min(D * D * lam / 4, 1.0) + hy * hy * lam / 12);
+            double g = (1 + 4.0 / 3 * sx * sx) * (1 + 2.0 / 3 * std::min(D * D * lam / 4, 1.0) + hy * hy * lam / 12);
+            if (sixth && lam > 0) {                                    // |ky| dy < pi here: the true ky^2 / lambda
+                const double s = sx * sx, Q = std::min(D * D * ky * ky / 4, 1.0);
+                g = ky * ky / lam * (1 + 4.0 / 3 * s + 71.0 / 45 * s * s + Q * (2.0 / 3 + 17.0 / 15 * s) + 17.0 / 45 * Q * Q);
+            }
             pred = 2 * std::atan(std::sqrt(tx * tx + D * D * lam / 4 * g));
             const double plain = 2 * std::atan(std::sqrt(tx * tx + D * D * lam / 4)), exact = D * std::hypot(kx, ky);
             if (my > 0) gain = std::max(gain, std::abs(plain - exact) / std::abs(pred - exact));
@@ -519,7 +523,7 @@ static void cart2d_o5(Comm& comm) {
             wdt = std::acos(cw);
             worst = std::max({worst, std::abs(wdt - pred), res / scale});
         }
-    check("cart2d irip, closure o5: vacuum dispersion of (kx, ky) modes = the corrected relation (dy = dx/4, 3.2 dx)",
+    check(std::string("cart2d irip, closure ") + (sixth ? "order6" : "o5") + ": vacuum dispersion of (kx, ky) modes = the corrected relation (dy = dx/4, 3.2 dx)",
           worst < 1e-11, fmt("last w dt %.6f", wdt) + fmt(" vs %.6f, max error %.1e", pred, worst) +
               fmt("; these modes: error against c |k| %.0f times smaller than the box closure", gain));
     // (b), (c): random fields
@@ -534,7 +538,7 @@ static void cart2d_o5(Comm& comm) {
             const int want[3] = {1, 1, 1};
             comm.decompose(d, want);
             Fields f(d);
-            f.o5 = true;
+            f.o5 = true; f.order6 = sixth;
             std::mt19937_64 rng(71 + open + int(4 * ry));
             std::normal_distribution<double> nd;
             for (Field* F : {&f.ex, &f.ey, &f.ez, &f.bx, &f.by, &f.bz}) {
@@ -554,13 +558,107 @@ static void cart2d_o5(Comm& comm) {
             }
             if (!open) wend = std::max(wend, f.energy() / w0);
         }
-    check("cart2d irip, closure o5: corrector = solve (periodic and open x); random fields over 400 steps (dy = dx/10 .. 3.2 dx) "
-          "below the bound 4.62 of the capped closure",
-          resid < 1e-12 && wmax < 4.62 && wmax > 0.2, fmt("max|Ex - X| %.1e", resid) + fmt(", W / W0 max %.3f, end %.3f", wmax, wend));
+    check(std::string("cart2d irip, closure ") + (sixth ? "order6" : "o5") + ": corrector = solve (periodic and open x); random fields over 400 steps (dy = dx/10 .. 3.2 dx) "
+          "below the bound of the capped closure (o5 4.62, order6 15.3)",
+          resid < 1e-12 && wmax < (sixth ? 15.3 : 4.62) && wmax > 0.2, fmt("max|Ex - X| %.1e", resid) + fmt(", W / W0 max %.3f, end %.3f", wmax, wend));
+}
+
+// C9b. The orders of the closures and what they give for a tightly focused harmonic. (a) The phase error of one oblique mode against
+//      c |k| on three grids (exact relation, measured by the step): order 2 (box), 4 (o5), 6 (order6). (b) A focus in a periodic box:
+//      waves with |k| near k0 and angles up to ~0.6 rad, exact fields at t = 0, in phase at the focus after 16 wavelengths of
+//      path (lambda0/12, dy = 2 dx); the field at the focus and the L2 error against the exact sum of the waves.
+static void cart2d_closure_order(Comm& comm) {
+    if (comm.size > 1) return;
+    double ord[3], fpeak[3], fl2[3];
+    for (int sc = 0; sc < 3; ++sc) {
+        double err[3];
+        for (int g = 0; g < 3; ++g) {
+            const int m = 1 << g;                                      // k D = 0.98, 0.49, 0.245 at 45 deg
+            Domain d = flat_box(comm, 8 * m, 8 * m, 0.7 / m, 0.7 / m, 0.4, Solver::IRip);
+            Fields f(d);
+            f.o5 = sc > 0; f.order6 = sc == 2;
+            const double kx = 2 * M_PI / d.L(0), ky = 2 * M_PI / d.L(1), k = std::hypot(kx, ky);
+            H ez(f.ez), bx(f.bx), by(f.by);
+            for (int j = 0; j < d.n[1]; ++j)
+                for (int i = 0; i < d.n[0]; ++i) {
+                    ez(i, j, 0) = std::cos(kx * i * d.h[0] + ky * j * d.h[1]);
+                    bx(i, j, 0) = ky / k * std::cos(kx * i * d.h[0] + ky * (j + 0.5) * d.h[1]);
+                    by(i, j, 0) = -kx / k * std::cos(kx * i * d.h[0] + ky * j * d.h[1]);
+                }
+            ez.put(f.ez); bx.put(f.bx); by.put(f.by);
+            comm.exchange(d, {&f.ex, &f.ey, &f.ez, &f.bx, &f.by, &f.bz});
+            std::vector<double> c;                                     // the mode's cosine and sine parts obey c+ + c- = 2 cos(w dt) c
+            for (int n = 0; n < 8; ++n) {
+                H e(f.ez);
+                double a = 0;
+                for (int j = 0; j < d.n[1]; ++j)
+                    for (int i = 0; i < d.n[0]; ++i) a += e(i, j, 0) * std::cos(kx * i * d.h[0] + ky * j * d.h[1] - 0.4);
+                c.push_back(a);
+                f.zero_currents(); f.step(comm);
+            }
+            double num = 0, den = 0;
+            for (size_t n = 1; n + 1 < c.size(); ++n) { num += (c[n + 1] + c[n - 1]) * 2 * c[n]; den += 4 * c[n] * c[n]; }
+            err[g] = std::abs(std::acos(num / den) / d.h[0] - k) / k;
+        }
+        ord[sc] = std::log2(err[1] / err[2]);
+        // (b)
+        const double lam0 = 2 * M_PI, dx = lam0 / 12;
+        Domain d = flat_box(comm, 96, 48, dx, 2 * dx, 0.4, Solver::IRip);      // 8 x 8 wavelengths
+        Fields f(d);
+        f.o5 = sc > 0; f.order6 = sc == 2;
+        const int steps = 192;                                         // 16 wavelengths
+        const double tf = steps * dx, x0 = d.L(0) / 2, y0 = d.L(1) / 2;
+        struct Mode { double kx, ky, a; };
+        std::vector<Mode> md;
+        double sum = 0;
+        for (int mx = 1; mx < 14; ++mx)
+            for (int my = -8; my <= 8; ++my) {
+                const double kx = 2 * M_PI * mx / d.L(0), ky = 2 * M_PI * my / d.L(1), k = std::hypot(kx, ky), th = std::atan2(ky, kx);
+                const double a = std::exp(-(k - 1) * (k - 1) / 0.04 - th * th / 0.16);
+                if (a > 1e-6) { md.push_back({kx, ky, a}); sum += a; }
+            }
+        auto wave = [&](double x, double y, double t, double* e, double* bxp, double* byp) {
+            *e = *bxp = *byp = 0;
+            for (const Mode& q : md) {
+                const double k = std::hypot(q.kx, q.ky), c = q.a / sum * std::cos(q.kx * (x - x0) + q.ky * (y - y0) - k * (t - tf));
+                *e += c; *bxp += q.ky / k * c; *byp -= q.kx / k * c;
+            }
+        };
+        H ez(f.ez), bx(f.bx), by(f.by);
+        for (int j = 0; j < d.n[1]; ++j)
+            for (int i = 0; i < d.n[0]; ++i) {
+                double e, b1, b2;
+                wave(i * d.h[0], j * d.h[1], 0, &e, &b1, &b2); ez(i, j, 0) = e; by(i, j, 0) = b2;
+                wave(i * d.h[0], (j + 0.5) * d.h[1], 0, &e, &b1, &b2); bx(i, j, 0) = b1;
+            }
+        ez.put(f.ez); bx.put(f.bx); by.put(f.by);
+        comm.exchange(d, {&f.ex, &f.ey, &f.ez, &f.bx, &f.by, &f.bz});
+        for (int n = 0; n < steps; ++n) { f.zero_currents(); f.step(comm); }
+        H e1(f.ez);
+        double s2 = 0, r2 = 0;
+        for (int j = 0; j < d.n[1]; ++j)
+            for (int i = 0; i < d.n[0]; ++i) {
+                double e, b1, b2;
+                wave(i * d.h[0], j * d.h[1], tf, &e, &b1, &b2);
+                s2 += e * e; r2 += (e1(i, j, 0) - e) * (e1(i, j, 0) - e);
+            }
+        fl2[sc] = std::sqrt(r2 / s2);
+        fpeak[sc] = e1(d.n[0] / 2, d.n[1] / 2, 0);
+    }
+    check("cart2d irip: order of the dispersion error of an oblique mode: box 2, o5 4, order6 6",
+          std::abs(ord[0] - 2) < 0.25 && std::abs(ord[1] - 4) < 0.4 && std::abs(ord[2] - 6) < 0.6,
+          fmt("box %.2f", ord[0]) + fmt(", o5 %.2f, order6 %.2f", ord[1], ord[2]));
+    check("cart2d irip: focus of angles to 0.6 rad after 16 wavelengths (lambda/12, dy = 2 dx) against the exact waves: "
+          "box worse than o5 worse than order6",
+          fl2[2] < 0.5 * fl2[1] && fl2[1] < 0.5 * fl2[0] && std::abs(fpeak[2] - 1) < 0.02,
+          fmt("field at the focus / exact: box %.4f", fpeak[0]) + fmt(", o5 %.4f, order6 %.4f", fpeak[1], fpeak[2]) +
+              fmt("; L2 error %.2e", fl2[0]) + fmt(", %.2e, %.2e", fl2[1], fl2[2]));
 }
 
 void test_cart2d(Comm& comm) {
-    cart2d_o5(comm);
+    cart2d_o5(comm, false);
+    cart2d_o5(comm, true);
+    cart2d_closure_order(comm);
     cart2d_filter_fallback(comm);
     cart2d_continuity(comm);
     cart2d_plasma(comm);

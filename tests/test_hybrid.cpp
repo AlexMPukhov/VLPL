@@ -1,6 +1,7 @@
 // Hybrid fluid markers (src/hybrid.hpp, docs/specs/hybrid.md, decision 132): the deck block, the centred rarefaction of a gamma = 5/3
 // slab against the analytic simple wave, the radiation pressure of a pulse reflected by a lossless overdense slab against
 // (1 + R) W0 / c, and the Ohmic heat of a collisional slab in the markers' thermal energy (energy balance).
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -9,7 +10,9 @@
 #include "common.hpp"
 #include "deck.hpp"
 #include "atomic.hpp"
+#include "collision_kernels.hpp"
 #include "hybrid.hpp"
+#include "lee_more.hpp"
 #include "impact.hpp"
 #include "medium.hpp"
 #include "sim.hpp"
@@ -428,12 +431,12 @@ static void hybrid_filter_force(Comm& comm) {
 // H6. collision_frequency = spitzer: (a) hybrid_spitzer_nu against the NRL formulary, nu_ei = 2.91e-6 Z n_e[cm^-3] lnL
 //     T_e[eV]^-3/2 s^-1 (lnL = 5 fixed; Al, Z = 12, 10 n_c, 280 eV at 0.8 um); (b) the cap of cold solid Al (Z = 2.44, 84.5 n_c,
 //     0.025 eV) against v_e / r_a in SI (v_F = hbar (3 pi^2 n_e)^1/3 / m_e); (c) a uniform marker slab: the medium's nu at the
-//     nodes inside = the marker value.
+//     nodes inside = the marker value; (d) the automatic lnL = that of the binary collision of a particle electron (coll_pair).
 static void hybrid_spitzer(Comm& comm) {
     const double lam = 0.8e-6, w0 = 2 * M_PI * 299792458.0 / lam, nccm = 1.1148542e21 / 0.64;
     {
         const double ne = 10, z = 12, T = 280;
-        const double got = hybrid_spitzer_nu(ne, ne / z, z, T / 510998.95, lam, 5.0);
+        const double got = hybrid_spitzer_nu(ne, ne / z, z, T / 510998.95, T / 510998.95, lam, 5.0);
         const double want = 2.91e-6 * z * ne * nccm * 5 * std::pow(T, -1.5) / w0;
         check("H6a Spitzer nu of a marker = NRL 2.91e-6 Z n_e lnL T^-3/2", std::abs(got / want - 1) < 2e-3, fmt("%.4f vs NRL %.4f", got, want));
     }
@@ -442,19 +445,38 @@ static void hybrid_spitzer(Comm& comm) {
         const double hbar = 1.054571817e-34, me = 9.1093837015e-31, nm3 = ne * nccm * 1e6, nim3 = ni * nccm * 1e6;
         const double vf = hbar * std::cbrt(3 * M_PI * M_PI * nm3) / me, te = 0.025 * 1.602176634e-19;
         const double ve = std::sqrt(3 * te / me + vf * vf), ra = std::cbrt(3 / (4 * M_PI * nim3));
-        const double want = ve / ra / w0, got = hybrid_spitzer_nu(ne, ni, z, 0.025 / 510998.95, lam, 0.0);
+        const double want = ve / ra / w0, got = hybrid_spitzer_nu(ne, ni, z, 0.025 / 510998.95, 0.025 / 510998.95, lam, 0.0);
         check("H6b Spitzer nu of cold solid Al capped at v_e / r_a", std::abs(got / want - 1) < 1e-6, fmt("%.4f vs %.4f", got, want));
+    }
+    {
+        // n_i [n_c], Z, T_e, T_i [eV]: classical and quantum b_min, lambda_D and the interatomic distance as the limit, the floor 2
+        const double k0 = 2 * M_PI / lam, cs[6][4] = {{5, 11, 300, 30}, {1.0 / 11, 11, 1000, 200}, {0.9, 11, 500, 100}, {34.5, 3, 40, 8}, {1, 1, 3000, 1000}, {0.01, 12, 100, 2000}};
+        double dev = 0, lo = 1e9, hi = 0;
+        for (auto& a : cs) {
+            const double te = a[2] / 510998.95, ti = a[3] / 510998.95, ne = a[0] * a[1], M = 49184, kre = k0 * 2.8179403262e-15;
+            CollParams P;
+            P.kre = kre; P.bq = 0.5 * 3.8615926796e-13 * k0; P.lt = 0; P.lnL = 0; P.angle = 0;
+            const double r = std::cbrt(3 * kre / ne), d2 = std::max(1 / (ne / te + a[0] * a[1] * a[1] / ti), r * r);
+            double u1[3] = {std::sqrt(3 * te), 0, 0}, u2[3] = {0, 0, 0}, L = 0;
+            coll_pair(u1, u2, 1, M, -1, a[1], 0, 1, 1, d2, P, 0.5, 0.5, false, false, L);
+            const double got = hybrid_coulomb_log(ne, a[0], a[1], te, ti, lam);
+            dev = std::max(dev, std::abs(got / L - 1)); lo = std::min(lo, got); hi = std::max(hi, got);
+        }
+        // a mixture: sum Z^2 n_i / T_i of H + C
+        const double mix = hybrid_coulomb_log(0.35, 0.1, 6, 500 / 510998.95, 100 / 510998.95, lam, 0.05 + 0.05 * 36), one = hybrid_coulomb_log(0.35, 0.05139, 6, 500 / 510998.95, 100 / 510998.95, lam);
+        check("H6d the automatic lnL of the markers = that of the binary collisions (v^2 = 3 T_e / m)", dev < 5e-3 && lo == 2 && hi > 6 && std::abs(mix / one - 1) < 1e-4,
+              fmt("max rel dev %.1e", dev) + fmt(", lnL %.2f .. %.2f", lo, hi) + fmt("; H + C %.4f = %.4f", mix, one));
     }
     const std::string t =
         "grid {\n geometry = cartesian2d\n lambda0 = 0.8 um\n nx = 64\n ny = 8\n dx = 0.02 um\n dy = 0.02 um\n t_end = 1 fs\n}\n"
         "numerics {\n solver = irip\n shape = 2\n}\n"
-        "hybrid {\n density = 10\n element = Al\n charge_state = 12\n T_e = 280 eV\n collision_frequency = spitzer\n ppc_x = 2\n ppc_y = 2\n"
+        "hybrid {\n density = 10\n element = Al\n charge_state = 12\n T_e = 280 eV\n T_i = 100 eV\n collision_frequency = spitzer\n ppc_x = 2\n ppc_y = 2\n"
         " profile = (x >= 0.3 um) * (x < 1 um)\n}\n"
         "output {\n dir = hybrid_tmp_out\n}\n";
     Config c = hdeck(t, tmp_deck("hybrid_tmp.deck"));
     Simulation sim(c, comm);
     sim.init();
-    const double want = hybrid_spitzer_nu(10, 10.0 / 12, 12, 280 / 510998.95, lam, 0.0);
+    const double want = hybrid_spitzer_nu(10, 10.0 / 12, 12, 280 / 510998.95, 100 / 510998.95, lam, 0.0);
     const std::vector<double> nu = sim.medium->nu[0].host();
     double dev = 0;
     int cnt = 0;
@@ -467,6 +489,51 @@ static void hybrid_spitzer(Comm& comm) {
         }
     dev = comm.allreduce_max(dev);
     check("H6c the medium's nu inside a uniform slab = the marker value", dev < 1e-10, fmt("max rel dev %.1e (nu %.4f)", dev, want));
+    std::remove(tmp_deck("hybrid_tmp.deck").c_str());
+}
+
+// H6e. coulomb_log_form = multifs: (a) the medium's nu in a uniform Al slab (10 n_c, Z = 11, 500 eV) = the Braginskii rate with the
+//     logarithm 4.38842433 of an independent implementation (as C10); (b) hybrid_collide: electrons take the logarithm with the
+//     ions, positrons keep the automatic one or the fixed one; (c) not together with a fixed coulomb_log.
+static void hybrid_log_multifs(Comm& comm) {
+    const double lam = 0.8e-6, te = 500 / 510998.95, ti = 100 / 510998.95;
+    auto text = [](const std::string& x) {
+        return "grid {\n geometry = cartesian2d\n lambda0 = 0.8 um\n nx = 64\n ny = 8\n dx = 0.02 um\n dy = 0.02 um\n t_end = 1 fs\n}\n"
+               "numerics {\n solver = irip\n shape = 2\n}\n"
+               "hybrid {\n density = 10\n element = Al\n charge_state = 11\n T_e = 500 eV\n T_i = 100 eV\n collision_frequency = spitzer\n ppc_x = 2\n"
+               " ppc_y = 2\n coulomb_log_form = multifs\n" + x + " profile = (x >= 0.3 um) * (x < 1 um)\n}\noutput {\n dir = hybrid_tmp_out\n}\n";
+    };
+    double dev = 0;
+    {
+        Config c = hdeck(text(""), tmp_deck("hybrid_tmp.deck"));
+        Simulation sim(c, comm);
+        sim.init();
+        const double want = hybrid_spitzer_nu(10, 10.0 / 11, 11, te, ti, lam, 4.38842433);
+        const std::vector<double> nu = sim.medium->nu[0].host();
+        for (int j = 0; j < sim.dom.n[1]; ++j)
+            for (int i = 0; i < sim.dom.n[0]; ++i) {
+                const double x = (sim.dom.off[0] + i) * 0.02;
+                if (x < 0.4 || x > 0.9) continue;
+                dev = std::max(dev, std::abs(nu[sim.medium->nu[0].idx(i, j, 0)] / want - 1));
+            }
+        dev = comm.allreduce_max(dev);
+    }
+    double dp[4];
+    int k = 0;
+    for (const double q : {-1.0, 1.0})
+        for (const int v : {0, 1}) {                  // v = 0: lnL 5 and lnl_ei = 8; 1: what it must equal
+            HybridBg bg;
+            bg.ni = 1; bg.zb = 11; bg.M = 49184; bg.ti = ti; bg.npic = 1;   // ions only
+            std::vector<double> ux(200, 0.05), uy(200, 0.0), uz(200, 0.0), w(200, 1.0), qq(200, q);
+            double dP[2][3] = {{0, 0, 0}, {0, 0, 0}}, dE[2] = {0, 0};
+            if (v == 0) hybrid_collide(bg, 200, ux.data(), uy.data(), uz.data(), w.data(), qq.data(), 1.0, 0.1, 5, lam, 77, dP, dE, nullptr, 8);
+            else hybrid_collide(bg, 200, ux.data(), uy.data(), uz.data(), w.data(), qq.data(), 1.0, 0.1, q < 0 ? 8 : 5, lam, 77, dP, dE);
+            dp[k++] = dP[1][0];
+        }
+    bool refused = false;
+    try { hdeck(text(" coulomb_log = 5\n"), tmp_deck("hybrid_tmp.deck")); } catch (const std::exception&) { refused = true; }
+    check("H6e coulomb_log_form = multifs of the markers: nu of the medium, electrons on marker ions, not with a fixed log",
+          dev < 1e-4 && dp[0] == dp[1] && dp[2] == dp[3] && dp[0] != dp[2] && dp[0] != 0 && refused, fmt("max rel dev of nu %.1e", dev) + fmt(", dP %.6e = %.6e", dp[0], dp[1]));
     std::remove(tmp_deck("hybrid_tmp.deck").c_str());
 }
 
@@ -1143,6 +1210,201 @@ static void hybrid_recombination_run(Comm& comm) {
               fmt(", min Z %.4f", zmin) + fmt(", energy %.1e", de[1]) + fmt(" / %.1e", de[0]));
     std::remove(tmp_deck("hybrid_tmp.deck").c_str());
 }
+// H11a. Electron-ion heat exchange of uniform markers at rest against the rate equation in SI units (Braginskii: 3/2 n_k dT_i/dt =
+//      3 (m_e / M_k) n_e nu_k (T_e - T_i), nu_k = 4 sqrt(2 pi) n_k Z_k^2 e^4 lnL / (3 (4 pi eps0)^2 sqrt(m_e) T_e^3/2)), RK4, for Al
+//      and for a mixture of H and C (one T_e, one T_i). Every electron is capped at v / r_a: nu_k = the average over a Maxwellian of
+//      min(C_k / v^3, v / r_a) v^2 / (3 v_t^2) x 3 (Simpson in v, SI). Third case: Al at 104 n_c and 40 eV, where the cap takes 40 %.
+static void hybrid_ei(Comm& comm) {
+    const double QE = 1.602176634e-19, ME = 9.1093837015e-31, KC = 8.9875517923e9, CL = 299792458.0, nc = 1.1148542e27;
+    for (int cs = 0; cs < 3; ++cs) {
+        const bool mix = cs == 1, cold = cs == 2;
+        const double T0 = cold ? 40 : 200, I0 = cold ? 8 : 20;
+        const std::string TT = cold ? " T_e = 40 eV\n T_i = 8 eV\n" : " T_e = 200 eV\n T_i = 20 eV\n";
+        const std::string t =
+            "grid {\n geometry = cartesian2d\n lambda0 = 1 um\n nx = 16\n ny = 8\n dx = 0.05 um\n dy = 0.05 um\n t_end = 200 fs\n}\n"
+            "numerics {\n solver = irip\n shape = 2\n}\n"
+            "hybrid {\n ion_density = " + std::string(mix ? "5" : cold ? "34.7" : "4") + "\n mass = " + (mix ? "1836.15" : "49184") + "\n charge_state = " +
+            (mix ? "1" : cold ? "3" : "10") + "\n" + TT + " every = 10\n force = false\n pressure = false\n gamma = 1\n"
+            " collision_frequency = spitzer\n coulomb_log = 5\n heat_conduction = false\n}\n" +
+            (mix ? "hybrid_ions C {\n mass = 21874.66\n charge_state = 6\n ion_density = 5\n T_e = 200 eV\n T_i = 20 eV\n}\n" : "") +
+            "output {\n dir = hybrid_tmp_out\n}\n";
+        Config c = hdeck(t, tmp_deck("hybrid_tmp.deck"));
+        Simulation s(c, comm);
+        s.init();
+        double k0, e0, e1, pp[3];
+        s.hybrid->sums(k0, e0, pp);
+        while (!s.finished()) s.step();
+        s.hybrid->sums(k0, e1, pp);
+        double ev[2] = {e0, e1};
+        comm.allreduce_sum(ev, 2);
+        const std::vector<std::array<double, 3>> kd = mix ? std::vector<std::array<double, 3>>{{5, 1, 1836.15}, {5, 6, 21874.66}} : std::vector<std::array<double, 3>>{{cold ? 34.7 : 4.0, cold ? 3.0 : 10.0, 49184}};
+        double ne = 0, nit = 0;
+        for (auto& k : kd) { ne += k[0] * k[1]; nit += k[0]; }
+        auto rate = [&](double te, double ti) {           // dT_i / dt [eV / s]
+            double r = 0;
+            for (auto& k : kd) {
+                const double e2 = KC * QE * QE;
+                const double C = 4 * M_PI * k[0] * nc * k[1] * k[1] * e2 * e2 * 5 / (ME * ME), ra = std::cbrt(3 / (4 * M_PI * k[0] * nc)), vt = std::sqrt(te * QE / ME);
+                double nu = 0;                            // int 4 pi v^2 f_M min(C / v^3, v / r_a) v^2 / (3 v_t^2) dv: C sqrt(2 / pi) / (3 v_t^3) without the cap
+                const int NV = 2000;
+                for (int q = 1; q <= NV; ++q) {
+                    const double v = 10 * vt * q / NV, x = v / vt;
+                    nu += (q == NV ? 1 : q % 2 ? 4 : 2) * std::min(C / (v * v * v), v / ra) * x * x * x * x * std::exp(-0.5 * x * x);
+                }
+                nu *= std::sqrt(2 / M_PI) / 3 * (10.0 / NV) / 3;
+                r += 2 / k[2] * ne * nu * (te - ti) / nit;
+            }
+            return r;
+        };
+        const double T = s.hybrid->msteps * 10 * s.dom.dt() * 1e-6 / (2 * M_PI * CL);
+        const double Z = ne / nit;
+        double ti = I0;
+        const int N = 400;
+        auto f = [&](double y) { return rate(T0 - (y - I0) / Z, y); };
+        for (int q = 0; q < N; ++q) {
+            const double h = T / N, a = f(ti), b = f(ti + h / 2 * a), g = f(ti + h / 2 * b), e = f(ti + h * g);
+            ti += h / 6 * (a + 2 * b + 2 * g + e);
+        }
+        const double te = T0 - (ti - I0) / Z;
+        double dev = 0;
+        for (double v : s.hybrid->mk.get(s.hybrid->sti)) dev = std::max(dev, std::abs(v * 510998.95 / ti - 1));
+        for (double v : s.hybrid->mk.get(s.hybrid->ste)) dev = std::max(dev, std::abs(v * 510998.95 / te - 1));
+        dev = comm.allreduce_max(dev);
+        check(std::string("hybrid H11a: electron-ion heat exchange vs the rate equation, ") + (mix ? "H + C" : cold ? "Al, 104 n_c, 40 eV" : "Al"),
+              dev < 2e-4 && std::abs(ev[1] / ev[0] - 1) < 1e-12 && s.hybrid->ei_energy > 0,
+              fmt("max rel dev %.1e", dev) + fmt(" (T_i %.0f", I0) + fmt(" -> %.2f eV", ti) + fmt(", T_e -> %.2f eV)", te) + fmt(", energy %.1e", ev[1] / ev[0] - 1));
+    }
+    // H11e. The cap factors by themselves: the closed form against the integral over a Maxwellian, the Fermi form against the direct
+    // integral over v (Fermi: T / T_F = 0.3, 1), its limits for T >> T_F and T << T_F
+    double em = 0, ef = 0, el = 0;
+    for (double x : {0.05, 0.3, 1.0, 1.7, 3.0, 6.0}) {
+        const double x4 = x * x * x * x;
+        auto integral = [&](auto mdf, double vm) {        // int min(1, v^4 / x^4) (-df/dv) dv, the kink at x on a node
+            double s = 0;
+            for (int part = 0; part < 2; ++part) {
+                const double a = part ? std::min(x, vm) : 0, b = part ? vm : std::min(x, vm), h = (b - a) / 4000;
+                for (int q = 0; q <= 4000; ++q) {
+                    const double v = a + q * h;
+                    s += (q == 0 || q == 4000 ? 1 : q % 2 ? 4 : 2) * h / 3 * (part ? 1 : v * v * v * v / x4) * mdf(v);
+                }
+            }
+            return s;
+        };
+        em = std::max(em, std::abs(ei_cap_factor(x4) / integral([](double v) { return v * std::exp(-0.5 * v * v); }, 12) - 1));
+        for (double tf : {0.3, 1.0}) {
+            double lo = -30, hi = 30;                     // eta from F_1/2(eta) = (2/3) (T_F / T)^(3/2)
+            for (int q = 0; q < 60; ++q) { const double m = 0.5 * (lo + hi); (fermi_half(m) < 2.0 / 3 * std::pow(tf, -1.5) ? lo : hi) = m; }
+            const double eta = lo, f0 = 1 / (1 + std::exp(-eta));
+            const double r = integral([eta](double v) { const double g = 1 / (1 + std::exp(0.5 * v * v - eta)); return v * g * (1 - g); }, 14) / f0;
+            ef = std::max(ef, std::abs(ei_cap_factor_fermi(x4, tf) / r - 1));
+        }
+        el = std::max(el, std::abs(ei_cap_factor_fermi(x4, 2500) / ei_cap_factor(x4) - 1));
+    }
+    const double t = 1e-3, d4 = ei_cap_factor_fermi(4 * 4 / (t * t), t), d1 = ei_cap_factor_fermi(4 * 0.25 / (t * t), t);   // v_F^4 / v_t^4 = 4 / t^2
+    check("hybrid H11e: the cap v / r_a on every electron: factor vs the integral over Maxwell / Fermi distributions, limits",
+          em < 1e-8 && ef < 1e-4 && el < 1e-3 && std::abs(4 * d4 - 1) < 1e-4 && std::abs(d1 - 1) < 1e-4,
+          fmt("Maxwell %.1e", em) + fmt(", Fermi %.1e", ef) + fmt(", T >> T_F %.1e", el) + fmt(", T << T_F: %.5f", d4) + fmt(" (0.25), %.5f (1)", d1));
+    std::remove(tmp_deck("hybrid_tmp.deck").c_str());
+}
+
+// H11b-d. Electron heat conduction. b: a 1 % wave of T_e along the diagonal (constant nu) decays with g(Z) (T_e / nu) k^2 / (3/2);
+//      c: nu ~ T^-3/2: the self-similar heat wave from a plane source (Zel'dovich & Raizer), T = T_m (t_0 / t)^(2/9) (1 - (x / x_f)^2)^(2/5),
+//      x_f ~ t^(2/9); d: a flux far above the limit is f n_e T_e sqrt(T_e / m_e).
+static void hybrid_conduction(Comm& comm) {
+    auto deck = [](int nx, int ny, double dx, double tend, const std::string& more) {
+        return "grid {\n geometry = cartesian2d\n lambda0 = 1 um\n nx = " + std::to_string(nx) + "\n ny = " + std::to_string(ny) + "\n dx = " +
+               fmt("%.6g um\n dy = ", dx) + fmt("%.6g um\n t_end = ", dx) + fmt("%.6g fs\n}\n", tend) +
+               "numerics {\n solver = irip\n shape = 2\n}\nhybrid {\n mass = 49184\n T_i = 0 eV\n force = false\n pressure = false\n gamma = 1\n"
+               " ei_exchange = false\n heat_conduction = true\n" + more + "}\noutput {\n dir = hybrid_tmp_out\n}\n";
+    };
+    const double mc2 = 510998.95;
+    auto thermal = [&](Simulation& s) { double k, e, p[3]; s.hybrid->sums(k, e, p); comm.allreduce_sum(&e, 1); return e; };
+    double err[2];
+    for (int r = 0; r < 2; ++r) {                      // b: Z = 4, T = 1 keV, nu = 0.5
+        const int N = 24 << r;
+        Config c = hdeck(deck(N, N, 1.6 / N, 60, " density = 4\n charge_state = 4\n T_e = 1 keV\n collision_frequency = 0.5\n heat_flux_limit = 0\n every = 2\n"), tmp_deck("hybrid_tmp.deck"));
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        const double k = 2 * M_PI / s.dom.L(0);
+        auto amp = [&](bool set) {
+            const auto X = H.mk.get(Species::X), Y = H.mk.get(Species::Y);
+            auto T = H.mk.get(H.ste);
+            double a[2] = {0, 0};
+            for (size_t p = 0; p < X.size(); ++p) {
+                const double sn = std::sin(k * (X[p] + Y[p]));
+                if (set) T[p] *= 1 + 0.01 * sn;
+                a[0] += T[p] * mc2 / 1000 * sn; a[1] += sn * sn;
+            }
+            if (set) H.mk.set(H.ste, T);
+            comm.allreduce_sum(a, 2);
+            return a[0] / a[1];
+        };
+        const double a0 = amp(true), e0 = thermal(s);
+        while (!s.finished()) s.step();
+        const double t = H.msteps * 2 * s.dom.dt(), D = 6.995 * 1000 / mc2 / 0.5 / 1.5;   // gamma_0(4) = 6.995 (Epperlein & Haines 1986)
+        const double got = std::log(a0 / amp(false)) / t, want = 2 * k * k * D;
+        err[r] = got / want - 1;
+        if (r == 1)
+            check("hybrid H11b: a wave of T_e decays with the Braginskii / Epperlein-Haines heat conductivity (Z = 4)",
+                  std::abs(err[1]) < 0.03 && std::abs(thermal(s) / e0 - 1) < 1e-12,
+                  fmt("rate %+.2e", err[1]) + fmt(" (%+.2e with 24 cells)", err[0]) + fmt(", decay %.2f e-foldings", got * t) + fmt(", energy %.1e", thermal(s) / e0 - 1) + fmt(", %.0f iterations", double(H.cond_iter)));
+    }
+    {                                                  // c: Z = 1, n_e = 40 n_c, lnL = 5, T_m = 1 keV, x_f = 1 um at t_0
+        Config c = hdeck(deck(320, 4, 0.0125, 55, " density = 40\n T_e = 1 keV\n collision_frequency = spitzer\n coulomb_log = 5\n heat_flux_limit = 0\n every = 5\n"), tmp_deck("hybrid_tmp.deck"));
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        const double xc = 0.5 * s.dom.L(0), xf = 2 * M_PI, Tm = 1000 / mc2;
+        // dT/dt = d/dx(a T^5/2 dT/dx): T = T_m (1 - x^2 / x_f^2)^(2/5) at t_0 = (2/9) (5/2) x_f^2 / (2 a T_m^5/2)
+        const double nu = hybrid_spitzer_nu(40, 40, 1, Tm, Tm, 1e-6, 5), a = 3.203 * Tm / nu / 1.5, t0 = (2.0 / 9) * 2.5 * xf * xf / (2 * a);
+        auto ref = [&](double x, double t) {
+            const double g = std::pow(1 + t / t0, 2.0 / 9), u = (x - xc) / (xf * g);
+            return u * u < 1 ? Tm / g * std::pow(1 - u * u, 0.4) : 0.0;
+        };
+        const auto X0 = H.mk.get(Species::X);
+        std::vector<double> T0(X0.size());
+        for (size_t p = 0; p < X0.size(); ++p) T0[p] = ref(X0[p], 0);
+        H.mk.set(H.ste, T0);
+        const double e0 = thermal(s);
+        while (!s.finished()) s.step();
+        const double t = H.msteps * 5 * s.dom.dt();
+        const auto X = H.mk.get(Species::X), TE = H.mk.get(H.ste);
+        double l[3] = {0, 0, 0}, tmin = 0;
+        for (size_t p = 0; p < X.size(); ++p) {
+            l[0] += std::abs(TE[p] - ref(X[p], t)); l[1] += ref(X[p], t); l[2] += std::abs(TE[p] - T0[p]);
+            tmin = std::min(tmin, TE[p]);
+        }
+        comm.allreduce_sum(l, 3);
+        check("hybrid H11c: nonlinear heat wave (kappa ~ T^5/2) vs the self-similar solution", l[0] / l[1] < 0.02 && l[2] / l[1] > 0.2 && tmin >= 0 && std::abs(thermal(s) / e0 - 1) < 1e-12,
+              fmt("L1 %.2e", l[0] / l[1]) + fmt(" (change since the start %.2f", l[2] / l[1]) + fmt(", front 1 -> %.2f um)", std::pow(1 + t / t0, 2.0 / 9)) + fmt(", energy %.1e", thermal(s) / e0 - 1));
+    }
+    {                                                  // d: T = T_0 (1 + 0.5 sin k x), nu = 1e-5: heat leaves the hot half at f n T_0^3/2 on both sides
+        Config c = hdeck(deck(128, 4, 0.05, 0.1, " density = 4\n T_e = 1 keV\n collision_frequency = 1e-5\n heat_flux_limit = 0.1\n every = 1\n"), tmp_deck("hybrid_tmp.deck"));
+        Simulation s(c, comm);
+        s.init();
+        Hybrid& H = *s.hybrid;
+        const double L = s.dom.L(0), T0 = 1000 / mc2;
+        const auto X = H.mk.get(Species::X), W = H.mk.get(Species::W);
+        auto T = H.mk.get(H.ste);
+        for (size_t p = 0; p < X.size(); ++p) T[p] *= 1 + 0.5 * std::sin(2 * M_PI * X[p] / L);
+        H.mk.set(H.ste, T);
+        H.conduct_heat(s.dom, comm, s.dom.dt());
+        const auto T1 = H.mk.get(H.ste);
+        double de = 0;
+        for (size_t p = 0; p < X.size(); ++p) if (X[p] < 0.5 * L) de += 1.5 * W[p] * (T[p] - T1[p]);
+        comm.allreduce_sum(&de, 1);
+        const double area = s.dom.L(1) * s.dom.h[2], want = 2 * 0.1 * 4 * std::pow(T0, 1.5) * area * s.dom.dt();
+        check("hybrid H11d: the heat flux far above the limit = f n_e T_e sqrt(T_e / m_e)", std::abs(de / want - 1) < 0.05, fmt("flux %+.2e", de / want - 1));
+    }
+    std::remove(tmp_deck("hybrid_tmp.deck").c_str());
+}
+
+void test_hybrid_heat(Comm& comm) {
+    hybrid_ei(comm);
+    hybrid_conduction(comm);
+}
+
 void test_hybrid(Comm& comm) {
     hybrid_ion_rates(comm);
     hybrid_ion_thermal(comm);
@@ -1156,6 +1418,7 @@ void test_hybrid(Comm& comm) {
     hybrid_motional_mirror(comm);
     hybrid_motional_stability(comm);
     hybrid_spitzer(comm);
+    hybrid_log_multifs(comm);
     hybrid_collide_rate(comm);
     hybrid_collide_markers(comm);
     hybrid_work_diag(comm);

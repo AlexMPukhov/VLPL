@@ -157,6 +157,35 @@ conserving is an open research item (cloud session).
 5. TNSA (foil, a0 ~ 10-30, n ~ 50-200 n_c, pre-plasma): proton cutoff vs Smilei/EPOCH within 10 %, Gauss law at
    round-off, total energy drift reported.
 
+### order6: the seven-cell closure (2026-12-23, decision 153, `numerics.closure = order6`)
+- o5 removes the leading (second-order) error of tan^2 a = tan^2 b + q g; order6 also the next one. With s = sin^2(kx D/2),
+  q = D^2 lam/4 (lam: the grid's k_perp^2), A = (true k_perp^2)/lam from the arcsine of each transverse axis and Q = q A:
+    g = A [1 + 4/3 s + 71/45 s^2 + Q (2/3 + 17/15 s) + 17/45 Q^2],   Q capped at 1 as in o5 (k_perp c dt <= 2).
+  s^2 takes two second differences: with mu_x of the step seven cells along x. The transverse grid error is removed completely
+  per mode (A), so dy may be coarser than dx at no cost in phase.
+- Phase error w/(c k) - 1 from the matrix of the scheme (`research/o5/order6.py`), dx = lambda0/128, dy = 3.2 dx:
+
+  | order, angle | box | o5 | order6 |
+  |---|---|---|---|
+  | 7, 0.4 rad | -3.8e-3 | -1.1e-4 | -2.4e-6 |
+  | 15, 0.2 rad | -3.6e-3 | -4.9e-4 | -6.8e-5 |
+  | 15, 0.6 rad | -4.2e-2 | -7.7e-3 | -2.9e-4 |
+  | 30, 0.4 rad | -4.9e-2 | -2.3e-2 | -8.0e-3 |
+
+- Stability (same script): spectral radius 1 to 1e-13 for every mode and dy/dx = 3.2, 1, 0.5, 0.2, 0.1 (neutral); transient growth of
+  the fields at the grid scale 2.45 / 3.76 / 3.85 / 3.87 / 3.87 (o5 1.40 / 2.05 / 2.12 / 2.15 / 2.16; box 1), in energy up to 15.
+  Grid-scale noise is amplified more than with o5: an option for resolved harmonics in vacuum, never a default.
+- The solve: per mode p(t) = 1 + q A t/4 (a0 + a1 s + a2 s^2), t = 2 + S, s = 1 - t/4, has one negative real root and a complex pair:
+  one real and two complex tridiagonal systems (xlines::solve_lines_c, also over ranks along x), polynomials in the same S as the
+  step, so the corrector's Ex, Bx equal the solution for periodic and open x.
+- Limits: iRIP in Cartesian boxes (2D, 3D); refused in RZ, with a TFSF laser, the side tube, media, metal, hybrid markers and the implicit
+  mover. CPML works on the same modes; its reflection with order6 has not been measured (o5: use ~32 cells).
+- Tests (tests/test_cart2d.cpp C9, C9b; tests/mpi.sh): modes follow the relation above to 6e-14 (dy = dx/4, 3.2 dx); corrector = solve to
+  4.5e-13 (periodic, open x); random fields over 400 steps reach 1.9 times their energy (o5 1.3); the error of an oblique mode against
+  c |k| falls with order 1.95 (box), 3.94 (o5), 5.91 (order6); a focus with angles to 0.6 rad after 16 wavelengths of path at only
+  lambda/12 and dy = 2 dx: field at the focus / exact 0.836 (box), 1.000 (o5), 1.002 (order6), L2 error of the field 32 %, 2.5 %, 0.29 %;
+  the streaming plasma on rank grids along x and x-y = 1 rank.
+
 ### O5 with CPML and the TFSF plane (2026-11-05, decision 75)
 - CPML: the solve of iRIP uses on a pml axis the eigenbasis of the stretched transverse operator of the kind (decision 41);
   the closure acts per mode of that basis, g_perp(lambda_y, lambda_z) with its eigenvalues, so L C_perp stays diagonal and the

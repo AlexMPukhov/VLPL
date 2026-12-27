@@ -109,11 +109,13 @@ time levels), Gauss 1.5e-18.
     hybrid { density (n_e / n_c = Z n_i / n_c) | ion_density (n_i / n_c), profile = f(x, y, z), element | mass (m_e;
              one is required, decision 148), charge_state = 1 (0 only with ion_density), T_e = 0, T_i = 0 (eV, keV),
              collision_frequency = 0 (nu / omega0; spitzer with plasma_state) | spitzer | lee_more, gamma = 5/3, ppc_x = ppc_y = ppc_z = 2,
-             every = 10, force = true, pressure = true, collisions = true, coulomb_log = 0, profile_every = 0,
+             every = 10, force = true, pressure = true, collisions = true, coulomb_log = 0, coulomb_log_form = perez | multifs,
+             profile_every = 0,
              motional = true, motional_form = charge | dipole, motional_current = markers | grid, motional_sweeps = 10,
              ionization = false, recombination = false,
              plasma_state = <ion species>, switch_density, return_density = switch_density,
-             return_density_from = all | markers, switch_atoms = 0, return_atoms = switch_atoms }
+             return_density_from = all | markers, switch_atoms = 0, return_atoms = switch_atoms,
+             electron_return (true with return_density > 0, motional and motional_form = charge) }
 
 Needs `numerics.solver = irip` (the medium); works with particles and either mover. The run summary prints the sound speed
 c_s = sqrt(gamma (Z T_e + T_i) / (M + Z)) and the fluid Courant number c_s dt_h / dx.
@@ -193,10 +195,30 @@ H5d (decision 137): E_x = g y + a (-1)^j, uniform P_y, u = 0, one accumulation w
 A constant nu of the Drude electrons is not usable for a hot, expanding foil: at the marker edge the medium over-absorbs the
 laser, and the heat on the few edge markers drives them to runaway temperatures. collision_frequency = spitzer gives every marker
 the electron-ion rate of Braginskii, nu = 1 / tau_e = (4 sqrt(2 pi) / 3) Z n_e e^4 lnL / (m^1/2 T_e^3/2) (code units:
-nu / omega0 = sqrt(2 pi) / (3 pi) Z (n_e / n_c) k0 r_e lnL / (T_e / m c^2)^3/2), lnL = coulomb_log or the NRL electron-ion
-form (>= 2), not above v_e / r_a (v_e^2 = 3 T_e / m + v_F^2, r_a the ion sphere radius: cold dense matter), with n_i from
+nu / omega0 = sqrt(2 pi) / (3 pi) Z (n_e / n_c) k0 r_e lnL / (T_e / m c^2)^3/2), lnL = coulomb_log or, without it, that
+of the binary collisions (below), not above v_e / r_a (v_e^2 = 3 T_e / m + v_F^2, r_a the ion sphere radius: cold dense matter), with n_i from
 the quadratic marker density; the nodes take the electron-weighted mean, sum Z w nu S / sum Z w S. A hot edge thus absorbs
 less (nu ~ T_e^-3/2). Test H6: against the NRL number 2.91e-6 Z n_e lnL T_e^-3/2 s^-1, the cap of cold Al in SI, the deposit.
+
+`coulomb_log_form = multifs` (decision 158, for comparisons): the electron-ion logarithm of the hydro code MULTI-fs instead (formula:
+collisions.md), from n_e, T_e and Z of the marker, in nu, the heat conduction, the electron-ion exchange and the collisions of PIC electrons with the
+marker ions. Set it in the electron-ion `collisions` block too, otherwise particles and markers differ. Test H6e.
+
+Automatic lnL (decision 156): the formula of the particles' binary collisions (collisions.md, Pérez et al. 2012) for an electron with v^2 =
+3 T_e / m on an ion at rest: lnL = max(2, 1/2 ln(1 + lambda_D^2 / b_min^2)), 1 / lambda_D^2 = n_e / T_e + sum Z^2 n_i / T_i (units with 4 pi e^2 = 1; all
+kinds of ions), lambda_D not below (3 / (4 pi max(n_e, n_i)))^(1/3), b_min = max(Z e^2 / (3 T_e), hbar / (2 sqrt(3 m T_e))). It enters nu, the heat
+conduction and the electron-ion exchange. Before, the markers had the NRL logarithm, screened by the electrons only: larger by 30 - 40 % in hot
+plasma, so the collision rate changed when a marker became particles. Test H6d: against the collision routine of the
+particles, 5.9e-4 for lnL 2 .. 8. For Al:
+
+| n_e / n_c, T_e / T_i [eV], Z | 104, 40 / 8, 3 | 72, 110 / 25, 9 | 55, 300 / 30, 11 | 10, 500 / 100, 11 | 1, 1000 / 200, 11 |
+|---|---|---|---|---|---|
+| NRL (before) | 2 (minimum) | 2 (minimum) | 2.70 | 4.32 | 6.51 |
+| as the particles | 2 (minimum) | 2 (minimum) | 2.05 | 3.12 | 4.96 |
+
+`lee_more` keeps its own logarithm (fi_transport.md): the same form with ion screening, T_eff = sqrt(T_e^2 + T_F^2) and the ion sphere radius as the
+lower limit of lambda_D.
+
 ## Markers back to particles (return_density; plasma_state only)
 
 With plasma_state the markers that expand below `return_density` (n_e / n_c, default switch_density; 0: never) become PIC
@@ -221,6 +243,76 @@ the vacuum side) and converts too early; each conversion uncovers the next layer
 Test P7 (test_plasma_state): all markers converted against the analytic state of the file (electrons -1.7e-15, ions, charge
 2e-16, momentum 1.3e-15, T_e 100.015 / 100 eV, T_i 20.002 / 20 eV, energy error 1.3e-11), and a threshold between that
 converts exactly the markers below it.
+
+## Electrons between the markers and the particles (electron_return; decision 157)
+
+Kinetic electrons that enter the dense plasma are neutralized by a return current of the medium. The electrons of that current come
+from the front of the marker region, and the medium keeps them there as its charge -div P < 0: electrons without temperature,
+pressure or collisions, which stay when the markers around them become particles. The total charge is right, but kinetic electrons are
+missing in front of the dense plasma, and as many too many are inside.
+
+With `electron_return` the medium charge is -div P + qs, and electrons go over between the two at every marker step, after the
+conversion of the markers. The charge deposit of every electron emitted is subtracted from qs, that of every electron taken up is
+added. So the total charge density and E do not change, and the Gauss law stays exact. What is exchanged is decided at each charge node
+by the time mean over one laser period of -div P plus the electrons already exchanged there.
+
+- Out: nodes with too many medium electrons where the markers have n_e < return_density, or at the edge of the medium. Pairs of
+  electrons +-p from a Maxwellian with the local T_e of the markers, no net momentum; a pair weighs return_density dV / (markers per
+  cell). The markers around pay the energy, at most half of their heat. Where markers exist one standard deviation of the particle noise
+  stays in the medium.
+- In: cells with a marker density n_e >= return_density and too few medium electrons. PIC electrons with less than 3/2 T_e in the
+  frame of the markers are taken out up to the charge missing; their momentum and energy go to the markers of the cell.
+- hybrid.txt, last columns: `electrons_out`, `electrons_in`, `electrons_out_energy`, `electrons_in_energy`, `electrons_left`.
+
+Not contained: the heat that the return current carries from the interior to the front. The front pays 3/2 T_e of its own
+temperature for each electron, the interior keeps the heat of those it gave.
+
+Test P11 (test_plasma_state): a charge set by hand between two columns; charge density of both together 1.2e-16, energy 7e-16,
+momentum 6e-16, emitted electrons 95.7 eV from markers of 100 eV, only cold electrons taken up; 1 and 4 ranks.
+
+## Heat exchange and heat conduction (ei_exchange, heat_conduction; decisions 154, 155)
+
+Both are on by default with `collision_frequency = spitzer | lee_more` (so with every plasma state file), off with a number.
+
+- Electron-ion exchange in every marker, after the ionization and before the kinds of a cell share their temperatures:
+  dT_i/dt = 2 (m_e / M) Z (T_e - T_i) nu_x, Z T_e + T_i kept. Exact for a fixed nu_x, nu_x taken at the middle of the step. nu_x is
+  Braginskii's 1 / tau_e with the logarithm of the medium and a cap on every electron: an electron of speed v collides at min(C / v^3, v / r_a),
+  as in the binary collisions, not at C / v^3 with a cap on the average (decision 155). The exchange is proportional to the integral of
+  min(C, v^4 / r_a) (-df/dv) dv; for a Maxwellian nu_x = R / tau_e with
+
+      R = e^(-x^2/2) + (8 - e^(-x^2/2) (x^4 + 4 x^2 + 8)) / x^4,   x^4 = C r_a / v_t^4 = 3 sqrt(pi/2) r_a / (v_t tau_e),   v_t^2 = T_e / m.
+
+  In a mixture C and r_a are those of the marker's own ions, as in the particle collisions. With lee_more the integral is taken over the
+  Fermi distribution (my choice; for T_e >> T_F the same R), without the conductivity factor A^alpha g_ee that the medium's nu
+  contains; with a number, nu_x = nu. The medium's nu and the heat conduction keep the cap v_e / r_a on the average.
+- Electron heat conduction: 3/2 n_e dT_e/dt = div(kappa grad T_e), kappa = g(Z) n_e T_e tau_e / m_e, g = 3.20 (Z = 1) .. 128 / (3 pi)
+  (Epperlein & Haines 1986; fit within 2 %); with lee_more g goes to pi^2 / 3 in a degenerate plasma (interpolation, my
+  choice). No magnetic field in kappa. The flux through a face is limited harmonically to f n_e T_e sqrt(T_e / m_e), f =
+  `heat_flux_limit`. Implicit Euler on the Jx nodes with the quadratic weights of the pressure, conjugate gradients on the grid of all
+  ranks. The heat of a node is the sum of its face fluxes, so the total is exact to round-off; nodes that lose share
+  the loss by the markers' heat, so no T_e becomes negative.
+- Closed at the marker edge: no heat goes by this term into vacuum or into the kinetic plasma. Kinetic electrons bring heat into the
+  markers by collisions only.
+- The heat capacity is that of a classical gas (3/2 T), also with lee_more.
+- hybrid.txt: `ei_heat` (net heat from electrons to ions), `conducted_heat` (heat moved between nodes).
+
+Tests (test_hybrid_heat): H11a uniform markers against the rate equation in SI units (Runge-Kutta): Al 6.2e-7,
+dense Al (104 n_c, 40 eV, the cap at work) 8.7e-8, a mixture of H and C 2.5e-5. H11e the factor R against the integral over the
+distribution: Maxwell 1.2e-12, Fermi 3.7e-7. H11b a 1 % wave of T_e along the diagonal, constant nu: decay rate -4.5 % / -1.3 % with 24 / 48 cells per wavelength. H11c
+kappa ~ T^5/2: the self-similar heat wave (Zel'dovich & Raizer): L1 2.0e-3 while the front moves from 1 to 1.4 um. H11d
+flux at the limit: 3e-5. Energy 1e-14 in all. Rank grids: tests/mpi_grid.sh hheat.
+
+With the rates of decision 154 the ions of the markers heat faster than the PIC ions: the slow electrons, which carry most of the exchange, reach the cap v / r_a
+first, and a cap on the average does not see that. Uniform Al boxes, rise of T_i in 30 fs [eV]:
+
+| n_e / n_c, Z, T_e / T_i [eV] | cap on the average, NRL lnL (154) | cap per electron (155) | and lnL of the particles (156) | particles |
+|---|---|---|---|---|
+| 104, 3, 40 / 8 | 1.42 | 0.84 | 0.84 | 0.75 |
+| 72, 9, 110 / 25 | 5.1 | 3.60 | 3.60 | 2.9 |
+| 55, 11, 300 / 30 | 5.7 | 4.84 | 3.76 | 3.5 |
+
+The rest of the difference is mostly numerical, on the PIC side: electrons and ions of unequal weight scatter by a large angle per step; with equal
+weights the first box gives 0.81. Whether the cap v / r_a is right in warm dense matter is not decided by this comparison.
 
 ## Impact ionization of the markers (hybrid.ionization = true; decision 139)
 
@@ -332,9 +424,17 @@ mass, element (ionization tables), charge state, density, temperatures and, from
 
 hybrid.profile_every = N: dir/hybrid_profile.txt every N steps, per global cell along x: n_e, n_i, T_e, T_i, v_x of the
 markers (sums over the cells across, reduced over the ranks).
+## Known limitation: the ions are heated where markers and particles meet
+
+At the edge of the markers the kinetic ions are pulled inwards by the field of the kinetic electrons, while the markers are pushed outwards
+by their own pressure. The two groups of ions drive into each other, and the relative motion becomes heat. Uniform Al plasma at rest, half
+markers, half particles, T_i = 100 eV at the start, after 0.45 ps: ions of the last 60 nm on the particle side 550 - 850 eV, against 90 - 130 eV in a
+fully kinetic run. The layer is 0.1 - 0.2 um thick and follows `switch_density`; more particles or a finer grid do not remove it. Do not use the ion temperature
+near the switch density.
+
 ## Not yet
 
 RZ (the medium in RZ exists; the markers need the radial weights); Z and T from an equation of state (Z now changes by
-impact ionization and recombination, not by field ionization); electron heat conduction; artificial viscosity (shocks);
+impact ionization and recombination, not by field ionization); heat flow from the markers into the kinetic plasma; artificial viscosity (shocks);
 conversion of PIC particles into markers (only markers -> particles exists); restarts, moving window, GPU kernels
 for the marker loops (host loops now, the grid parts on the device).

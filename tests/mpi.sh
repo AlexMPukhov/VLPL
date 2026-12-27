@@ -1393,6 +1393,10 @@ ygrid "iRIP x y, periodic" mpi_yi $D numerics.solver=irip grid.dy=0.25um grid.dz
     "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
 ygrid "iRIP x y, open x, closure o5" mpi_yo5 $D numerics.solver=irip numerics.closure=o5 grid.dy=0.25um grid.dz=0.25um \
     grid.boundary_x=open grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
+ygrid "iRIP x y, open x, closure order6" mpi_yo6 $D numerics.solver=irip numerics.closure=order6 grid.dy=0.25um grid.dz=0.25um \
+    grid.boundary_x=open grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
+ygrid "iRIP x y, periodic, closure order6" mpi_yo6p $D numerics.solver=irip numerics.closure=order6 grid.dy=0.25um grid.dz=0.25um \
+    grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
 ygrid "iRIP x y, pml y z" mpi_ypml $D numerics.solver=irip grid.dy=0.25um grid.dz=0.25um grid.boundary_y=pml grid.boundary_z=pml \
     pml.cells=8 grid.t_end=100fs output.every=10 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
 ygrid "iRIP x y, closure o5, pml y z" mpi_yo5pml $D numerics.solver=irip numerics.closure=o5 grid.dy=0.25um grid.dz=0.25um \

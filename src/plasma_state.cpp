@@ -166,6 +166,7 @@ void plasma_state_from_deck(const Deck& d, Config& c, double k0) {
     P.round = cs == "round";
     P.min_density = d.num("plasma_state", "min_density", Kind::Density, 0.0);
     if (P.min_density < 0) throw std::runtime_error("plasma_state.min_density >= 0");
+    P.hold = d.num("plasma_state", "hold", Kind::Time, 0.0) * c_si * k0;
     // origin: the run's axes (Cart3D x the laser axis = z of the file; RZ z)
     const char* ax = c.rz ? "z" : "xyz";
     for (int a = 0; a < (c.rz ? 1 : (c.flat ? 2 : 3)); ++a)
@@ -222,6 +223,7 @@ void plasma_state_from_deck(const Deck& d, Config& c, double k0) {
         }
         (void)ni; (void)ion;
     }
+    plasma_state_check_hold(c);
 #ifdef RIP_HDF5
     // the records exist and share one grid (checked on every rank: the file is opened, only attributes read)
     File F = open_state(P);
@@ -272,6 +274,8 @@ void plasma_state_summary(FILE* f, const Config& c) {
     std::fprintf(f, "  plasma state from %s%s: charge states %s, min_density %g n_c, origin (%g, %g, %g) k0^-1\n", P.path.c_str(),
                  P.iteration >= 0 ? (" iteration " + std::to_string(P.iteration)).c_str() : "", P.round ? "round" : "mix",
                  P.min_density, P.origin[0], P.origin[1], P.origin[2]);
+    if (P.hold > 0)
+        std::fprintf(f, "    held start: the plasma is a medium at rest until t = %g (1/omega0); the time of the file is t = %g\n", P.hold, P.hold);
     for (const SpeciesConfig& s : c.species)
         if (!s.pstate.empty())
             std::fprintf(f, "    species %s <- %s%s\n", s.name.c_str(), s.pstate.c_str(),
@@ -322,7 +326,9 @@ void plasma_state_laser(const Deck& d, const Config& c, LaserConfig& L, const st
         tc[k] = t[k] * ut * c_si * k0;                 // s -> 1/omega0 (k0 in 1/m)
         lf[k] = std::log(std::max(I[k] / Ipk, 1e-300));
     }
-    laser_envelope_register(L, tc, lf);
+    const double hold = d.num("plasma_state", "hold", Kind::Time, 0.0) * c_si * k0;
+    const double t_cut = tc[0];
+    if (hold > 0) for (double& x : tc) x += hold;      // held start: the time of the cut is t = hold; the wave before it: below
     L.env_peak = tc[kmax];
     if (!d.has(b, "a0")) {                             // linear polarization: I = eps0 c E0^2 / 2, a0 = e E0 / (m c omega)
         const double E0 = std::sqrt(2 * Ipk / (eps0 * c_si)), om = 2 * M_PI * c_si / c.lambda0;
@@ -339,6 +345,15 @@ void plasma_state_laser(const Deck& d, const Config& c, LaserConfig& L, const st
         L.xf = f * k0 + d.num("plasma_state", c.rz ? "z_origin" : "x_origin", Kind::Length, 0.0) * k0;
     }
     L.tc = -L.xf;                                      // the table time is the time at the focus
+    if (hold > 0) {                                    // the intensity of the cut before the cut, risen over HOLD_RAMP at the entrance
+        const double a = std::max(0.0, L.xf), b0 = a + HOLD_RAMP;
+        if (!(t_cut >= 0) || !(b0 < tc[0]))
+            throw std::runtime_error("plasma_state.hold: longer than the way of the light from the left edge to the focus plus 10 laser periods");
+        const double l0 = lf[0];
+        tc.insert(tc.begin(), {a, b0});
+        lf.insert(lf.begin(), {l0 - 18.420680743952367, l0});   // from 1e-8 of the intensity
+    }
+    laser_envelope_register(L, tc, lf);
     if (!(L.a0 > 0) || !(L.w0 > 0)) throw std::runtime_error(w + "a0 > 0 and waist > 0");
 #endif
 }
@@ -558,7 +573,11 @@ bool plasma_state_hybrid_point(Simulation& sim, const double* p, HybridPoint& o)
     double q[3];
     M.file_point(p, q);
     Stencil S;
-    if (!stencil(D, q, S) || !hybrid_switch(c, D, S)) return false;
+    if (!stencil(D, q, S)) return false;
+    if (!hybrid_switch(c, D, S)) {                     // held start: the plasma below the switch is markers too until the release
+        const double ne = sim.held ? ne_mean(D, S) : 0.0;
+        if (!(ne > 0) || ne < c.pstate.min_density) return false;
+    }
     size_t s = 0;                                      // the file species of the kind asked for (decision 140)
     if (!c.hybrid.kinds.empty()) {
         const std::string& nm = c.hybrid.kinds.at(size_t(o.kind)).pstate;
@@ -569,7 +588,7 @@ bool plasma_state_hybrid_point(Simulation& sim, const double* p, HybridPoint& o)
     o.z = std::min(std::max(at(D.zbar[s], S), 0.0), double(D.zmax[s]));
     o.te = std::max(0.0, at(D.te, S));
     o.ti = std::max(0.0, at(D.ti, S));
-    for (int a = 0; a < 3; ++a) o.v[a] = at(D.v[a], S);
+    for (int a = 0; a < 3; ++a) o.v[a] = sim.held ? 0.0 : at(D.v[a], S);
     return true;
 }
 

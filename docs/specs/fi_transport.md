@@ -16,7 +16,7 @@ markers' collisions slow and scatter the beam electrons. The tests check these p
 
 - Medium: dJ/dt = wp^2 E - nu J (code units, wp^2 = n_e / n_c), so sigma = wp^2 / nu, in steady state E = eta J with
   eta = nu / wp^2 and the heat per volume eta J^2 (decision 84), given to the markers' T_e (hybrid.md, step 1 of the marker step).
-- nu per marker, `spitzer` (unchanged since decision 132): Braginskii 1 / tau_e with the NRL logarithm and the cap v_e / r_a,
+- nu per marker, `spitzer`: Braginskii 1 / tau_e with the logarithm of the binary collisions (decision 156; before: NRL) and the cap v_e / r_a,
   i.e. sigma = n e^2 tau_e / m (no alpha_0).
 - nu per marker, `lee_more` (new, src/lee_more.hpp): nu is chosen so that sigma is the Lee-More conductivity with the
   electron-electron correction,
@@ -48,7 +48,8 @@ markers' collisions slow and scatter the beam electrons. The tests check these p
 - FT1 Ohmic heating: a uniform 2 MeV beam (with a neutralizing immobile ion background) in a periodic DT marker slab, Spitzer
   nu with lnL = 5, collisions off: the mean T_e and the beam gamma against the coupled ODEs (3/2) n_e dT/dt = (nu(T) / wp^2) j^2,
   n_b d gamma / dt = -(3/2) n_e dT/dt, j = n_b beta(gamma) (RK4, nu from the same function). n_e = 1e3 and 1e4 n_c (omega_p dt
-  9.9 and 31). Third case: lee_more at 1e5 n_c (degenerate, T_F ~ 0.84 keV; omega_p dt 99). The box is 20 um tall:
+  9.9 and 31). Third case: lee_more at 1e5 n_c (degenerate, T_F ~ 0.84 keV; omega_p dt 99). These with `ei_exchange = false`; two cases with the
+  exchange (1e4 and 1e5 n_c) against the same ODEs with T_i: T_e rise 69.54 vs 69.51 eV and 81.15 vs 81.12 eV. The box is 20 um tall:
   in a 0.2 um box the cold uniform beam filaments (B_z, one wavelength over L_y, growth ~0.06 omega0 at 1e5 n_c, onset at t ~
   120 seeded by noise) and the field took 13 % (1e5 n_c) and 3 % (1e4 n_c) of the beam loss; run to run the onset moved. The beam also gives the field energy (the inductive start, E = eta j) and the medium's kinetic energy: its gamma
   drop minus (W_field + K_medium) / W_beam per unit gamma is compared with the ODE (W_field alone was 1.3 % of the drop).

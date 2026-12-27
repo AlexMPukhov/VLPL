@@ -70,6 +70,7 @@ public:
     struct XAbsorber { int cells = 0; double kappa = 0; } xabs;
     std::shared_ptr<struct IripWork> irip;   // scratch of the implicit solver (src/irip.cpp), on first use
     bool o5 = false;                 // numerics.closure = o5: the dispersion-corrected closure of iRIP (decision 72)
+    bool order6 = false;             // numerics.closure = order6 (with o5 = true): the seven-cell closure, Cartesian boxes only
     class Medium* medium = nullptr;  // O7: linear-response media in iRIP (medium.hpp, decision 84); null: none
     class Metal3* metal = nullptr;   // embedded perfect conductor (block metal, metal3d.hpp, decision 102); null: none
     class Dielectric3* diel = nullptr;   // dielectric blocks (dielectric3d.hpp, decision 100); null: none

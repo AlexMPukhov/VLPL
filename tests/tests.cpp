@@ -997,6 +997,7 @@ int main(int argc, char** argv) {
     run("test_collisions", [&] { test_collisions(comm); }, true);   // its own one-rank Comm per case
     run("test_pairs", [&] { test_pairs(comm); });
     run("test_plasma_state", [&] { test_plasma_state(comm); });
+    run("test_hybrid_heat", [&] { test_hybrid_heat(comm); });
     run("test_hybrid", [&] { test_hybrid(comm); });
     run("test_hybrid_kinds", [&] { test_hybrid_kinds(comm); });
     run("test_fi_transport", [&] { test_fi_transport(comm); });

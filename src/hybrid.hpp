@@ -11,8 +11,8 @@
 //   4. deposits wp^2 = sum Z w S / dV (linear weights) and nu on every current component: the medium moves with the fluid.
 // J and P of the medium stay on the grid (the Gauss law stays exact: -div P is not touched); where wp^2 changes, the medium
 // energy J^2 / (2 wp^2) changes: its change is booked as `rebuild` (dir/hybrid.txt), J is zeroed where wp^2 becomes 0.
-// Cartesian (3D, cartesian2d), host loops over the markers (the grid parts on the device). Not yet: RZ, Z from an EOS, heat
-// conduction, artificial viscosity, conversion to kinetic particles (stage 2), restarts, moving window.
+// Cartesian (3D, cartesian2d), host loops over the markers (the grid parts on the device). Not yet: RZ, Z from an EOS,
+// artificial viscosity, conversion to kinetic particles (stage 2), restarts, moving window.
 #pragma once
 #include <cstdio>
 #include <functional>
@@ -54,6 +54,9 @@ struct HybridConfig {
     bool spitzer = false;        // collision_frequency = spitzer: nu per marker, Spitzer e-i with the cap v_e / r_a (deposited by electrons)
     bool nu_given = true;        // false: collision_frequency not in the deck and 0 (safety.cpp warns)
     bool lee_more = false;       // collision_frequency = lee_more: the Spitzer rate with degeneracy and the Lee-More logarithm (src/lee_more.hpp)
+    bool ei_exchange = false;    // T_e and T_i of a marker relax to each other, rate 2 (m_e / M) / tau_e, every electron capped at v / r_a (default: on with spitzer, lee_more)
+    bool conduction = false;     // heat_conduction: electron heat conduction among the markers (default: on with spitzer, lee_more)
+    double flux_limit = 0.1;     // heat_flux_limit f: q <= f n_e T_e sqrt(T_e / m_e) (0: no limit)
     double gamma = 5.0 / 3.0;    // adiabatic index (gamma = 1: isothermal)
     int ppc[3] = {2, 2, 2};      // markers per cell along x, y, z (z ignored in cartesian2d)
     int every = 10;              // field steps per marker step
@@ -72,8 +75,12 @@ struct HybridConfig {
     long profile_every = 0;      // dir/hybrid_profile.txt every so many field steps (0: none): the markers along x
     bool collisions = true;      // binary collisions of the PIC particles with the markers' ions and electrons (decision 132)
     double coulomb_log = 0;      // > 0: fixed Coulomb logarithm of those collisions; 0: automatic
+    bool log_multifs = false;    // coulomb_log_form = multifs: the electron-ion logarithm of MULTI-fs (decision 158)
     double return_density = 0;   // with pstate: a marker whose n_e (Z times its ion density) falls below this becomes PIC particles
                                  // (default switch_density; 0: never)
+    bool electron_return = false;   // electrons of the medium that reach its front become PIC electrons, PIC electrons that cooled inside
+                                 // the dense plasma are taken up (decision 157; default: on with return_density > 0 and the
+                                 // charge form of motional)
     bool return_all = true;      // return_density_from = all (default): the threshold is on the full n_e at the marker, Z ns + the PIC electrons
                                  // (quadratic weights); markers: Z ns of the markers alone
     double switch_atoms = 0;     // with pstate: markers also where n_i >= switch_atoms (n_c), whatever Z (0: off): cold or neutral
@@ -110,6 +117,9 @@ public:
     std::vector<HybridKind> kinds;   // decision 140: per ion kind; kinds[0] mirrors zmax, rate_tab ... below
     int skd = -1;                // the kind of each marker (attribute "kd"; only with several kinds)
     double equil_energy = 0;     // energy moved between markers by the temperature equilibration of a cell (0 to round-off)
+    double ei_energy = 0;        // heat given by the electrons to the ions of the markers since the start (net; summed over the ranks)
+    double cond_energy = 0;      // heat moved between grid nodes by the conduction since the start (summed over the ranks)
+    int cond_iter = 0;           // iterations of the last heat solve
     Species mk;                  // the markers: X..Z, UX..UZ = v, W = ions; te, ti [m_e c^2], nl (n_i at the last step), zb (Z)
     int ste = -1, sti = -1, snl = -1, szb = -1;
     int szf = -1;                // recombination: the floor of Z of each marker (its Z at load)
@@ -143,6 +153,15 @@ public:
     double conv_count = 0, conv_weight = 0;   // markers turned into particles and their ions (sum w) since the start (summed over the ranks)
     double conv_energy = 0;      // energy of those markers (kinetic + thermal) given to the particles (summed over the ranks)
     double conv_error = 0;       // energy of the new particles minus that of the markers (relativistic remainder; summed over the ranks)
+    // electron_return (decision 157)
+    int order = 0;               // particle shape order of the run (the charge deposit); 0: electron_return off
+    Field qm;                    // -div P of the medium summed over the marker steps since the last exchange
+    double tqm = 0;              // time covered by qm
+    int nqm = 0;                 // marker steps in qm
+    std::vector<double> led;     // per node: the electrons already exchanged there (+ out, - in; charge density), nearest node
+    double ret_out = 0, ret_in = 0;     // electrons (sum w) emitted by the medium and taken up by it since the start (summed over the ranks)
+    double ret_eout = 0, ret_ein = 0;   // their energy, paid by and given to the markers (summed over the ranks)
+    double ret_left = 0;         // the electrons (sum w) still at rest at the front of the medium after the last exchange
     double dt = 0;               // field step
     double wp2max = 0;           // the largest wp^2 at the setup (local)
     // ionization (cfg.ionization): rate tables <sigma v>_k(T_e) of the thermal electrons, the impact tables of the PIC electrons,
@@ -162,6 +181,9 @@ public:
     void accumulate(const Domain& d, Comm& comm, Medium& M, Fields& F);
     // the marker step (collective)
     void advance(const Domain& d, Comm& comm, Medium& M, const std::vector<Species*>* pic = nullptr, long step = 0);   // pic: the PIC species
+    // the electron-ion heat exchange and the electron heat conduction of the markers over a time dtm (collective); called by advance
+    void exchange_heat(const Domain& d, Comm& comm, double dtm);
+    void conduct_heat(const Domain& d, Comm& comm, double dtm);
     // local sums: kinetic sum m v^2 / 2, thermal sum 3/2 w (Z T_e + T_i), momentum sum m v
     void sums(double& kin, double& th, double p[3]) const;
     // wp^2 and nu of M from the markers (collective); returns the largest wp^2 (local)
@@ -179,6 +201,12 @@ public:
     // the same with one PIC ion species per kind (ions[k] takes the ions of the markers of kind k)
     size_t to_particles(const Domain& d, Comm& comm, Species& e, const std::vector<Species*>& ions, const std::vector<double>& ns,
                         double threshold, long step, const std::vector<double>* ni = nullptr);
+    // electron_return: called in every marker step after to_particles; every laser period (the mean of the medium charge over it)
+    // the electrons of the medium at its front (nodes with less than return_density of marker electrons) are emitted as pairs
+    // u = +-s of a Maxwellian of the markers' T_e near the node, whose energy these markers pay; in cells of the dense plasma with a positive
+    // medium charge PIC electrons with less than 3/2 T_e are taken up, momentum and energy to the markers of the cell
+    // (collective). Returns true if an exchange took place.
+    bool return_electrons(const Domain& d, Comm& comm, Medium& M, Species& e, long step, double dtm, bool now = false);
     // the kind of each marker (all 0 with one kind)
     std::vector<int> marker_kinds() const;
     // the number density [n_c] of the ions of kind k at each marker (quadratic weights; collective)
@@ -213,7 +241,7 @@ struct HybridImpact {
 };
 void hybrid_collide(const HybridBg& b, size_t n, double* ux, double* uy, double* uz, const double* w, const double* q, double m,
                     double dt, double coulomb_log, double lambda0, unsigned long long seed, double dP[2][3], double dE[2],
-                    HybridImpact* imp = nullptr);
+                    HybridImpact* imp = nullptr, double lnl_ei = 0);   // lnl_ei > 0: the logarithm of electrons (q = -1, m = 1) with the ions
 // The thermal rates of impact ionization: <sigma_k v> over a Maxwell-Juettner distribution at T_i = HYB_T0 exp(i / HYB_TA)
 // (m c^2), stored as the smooth S[k * HYB_NT + i] = <sigma_k v> exp(I_k / T_i) and I_k at S[Z * HYB_NT + k]; sigma_k the RBEB
 // cross-section of the ion k -> k + 1 (impact.hpp; the same as the PIC impact ionization), in the units of
@@ -238,7 +266,11 @@ double hybrid_ion_cum(const std::vector<double>& ipc, const std::vector<double>&
 double hybrid_thermal_ionize(const std::vector<double>& S, const std::vector<double>& ip, const std::vector<double>& ipc, int zmax,
                              double ni, double& z, double& te, double dt, double kdeg = 0, double zfloor = 0);
 // collision_frequency = spitzer: the electron-ion collision frequency nu / omega0 of a marker (Braginskii 1 / tau_e,
-// (4 sqrt(2 pi) / 3) Z n_e e^4 lnL / (m^1/2 T_e^3/2)) from its n_e, n_i [n_c], Z and T_e [m_e c^2]; lnL fixed (> 0) or the NRL
-// electron-ion form (>= 2); not above v_e / r_a (v_e^2 = 3 T_e / m + v_F^2, r_a the ion sphere radius: the mean free path
-// cannot fall below the interatomic distance; cold dense matter).
-double hybrid_spitzer_nu(double ne, double ni, double z, double te, double lambda0, double coulomb_log);
+// (4 sqrt(2 pi) / 3) Z n_e e^4 lnL / (m^1/2 T_e^3/2)) from its n_e, n_i [n_c], Z and T_e [m_e c^2]; lnL fixed (> 0) or automatic
+// (below); not above v_e / r_a (v_e^2 = 3 T_e / m + v_F^2, r_a the ion sphere radius: the mean free path
+// cannot fall below the interatomic distance; cold dense matter), unless cap = false.
+// The automatic lnL is that of the binary collisions of the particles (collision_kernels.hpp, Perez et al. 2012) for an electron with
+// v^2 = 3 T_e / m on an ion at rest: max(2, 1/2 ln(1 + lambda_D^2 / b_min^2)), lambda_D^-2 = n_e / T_e + sum Z^2 n_i / T_i, lambda_D not below
+// (3 / (4 pi max(n_e, n_i)))^(1/3), b_min = max(Z e^2 / (3 T_e), hbar / (2 sqrt(3 m T_e))). z2n = sum Z^2 n_i of a mixture (0: z^2 ni).
+double hybrid_coulomb_log(double ne, double ni, double z, double te, double ti, double lambda0, double z2n = 0);
+double hybrid_spitzer_nu(double ne, double ni, double z, double te, double ti, double lambda0, double coulomb_log, bool cap = true, double z2n = 0);

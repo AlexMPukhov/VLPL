@@ -33,6 +33,7 @@ struct CollisionConfig {
     std::string name;                  // the block name (collisions [<name>])
     std::string sp1, sp2;              // species; sp2 == sp1: collisions within one species
     double coulomb_log = 0;            // > 0: fixed; 0: automatic (Perez: the Debye length of the cell, b_min classical/quantum)
+    bool multifs = false;              // coulomb_log_form = multifs: the automatic log of MULTI-fs (electron-ion blocks)
     long every = 1;                    // collide every `every` steps (with every dt)
     int angle = 0;                     // 0: nanbu, 1: smilei5 (the fit of Smilei 5.1)
     bool cap = true;                   // low_t_cap: Perez's low-temperature limit of s (mean free path >= interatomic distance)

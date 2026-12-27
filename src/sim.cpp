@@ -254,8 +254,9 @@ Config Config::from_deck(const Deck& d) {
         if (c.solver == Solver::Yee) c.cfl = d.num("numerics", "cfl", Kind::None, 0.98);
         else if (d.has("numerics", "cfl")) throw std::runtime_error("numerics.cfl applies to solver = yee only (RIP-CC, iRIP: c dt = dx)");
         const std::string cl = d.str("numerics", "closure", "box");
-        if (cl != "box" && cl != "o5") throw std::runtime_error("numerics.closure: box or o5");
-        c.o5 = cl == "o5";
+        if (cl != "box" && cl != "o5" && cl != "order6") throw std::runtime_error("numerics.closure: box, o5 or order6");
+        c.order6 = cl == "order6";
+        c.o5 = cl == "o5" || c.order6;                                  // order6: everything o5 is refused with, too
         const std::string rg = d.str("numerics", "rz_gather", "plain");     // decision 106: plain by default (matched: dense targets, decision 80)
         if (rg != "plain" && rg != "matched" && rg != "energy") throw std::runtime_error("numerics.rz_gather: plain, matched or energy");
         c.rz_gather_matched = rg == "matched" || rg == "energy";
@@ -275,7 +276,7 @@ Config Config::from_deck(const Deck& d) {
         if (rac != "regular" && rac != "raw") throw std::runtime_error("numerics.rz_axis_current: regular or raw");
         c.rz_axis_regular = rac == "regular";
         if (c.rz_axis_cut < 0) throw std::runtime_error("numerics.rz_axis_cut >= 0 (0: off)");
-        if (c.o5 && c.solver != Solver::IRip) throw std::runtime_error("numerics.closure = o5: solver = irip only");
+        if (c.o5 && c.solver != Solver::IRip) throw std::runtime_error("numerics.closure = o5, order6: solver = irip only");
     }
     const std::string p = d.str("numerics", "pusher", "higuera_cary");
     if (p == "boris") c.pusher = Pusher::Boris;
@@ -824,6 +825,12 @@ void Config::check() const {
                                      "media, window, metal, lasers, ionization or checkpoints; current filter binomial only "
                                      "(decision 126)");
     }
+    if (order6) {                                    // decision 153: no incident field with this closure yet, no RZ
+        if (rz) throw std::runtime_error("numerics.closure = order6: Cartesian boxes only (RZ: o5)");
+        if (side.on) throw std::runtime_error("numerics.closure = order6: no side tube (o5)");
+        for (const LaserConfig& L : all_lasers())
+            if (L.enabled && L.tfsf_x >= 0) throw std::runtime_error("numerics.closure = order6: no TFSF laser (o5)");
+    }
     if (free_space && (!beam_split || !slice_neutral || solver != Solver::IRip || o5 || flat))
         throw std::runtime_error("numerics.free_space: needs beam_split, slice_neutral and solver = irip (box closure, not o5), "
                                  "Cart3D (decision 127)");
@@ -1096,7 +1103,7 @@ void Config::summary(FILE* f, int ranks) const {
         return;
     }
     if (solver == Solver::Yee) std::fprintf(f, "VLPL  (Yee solver, cfl %.4g)\n", cfl);
-    else if (solver == Solver::IRip) std::fprintf(f, "VLPL-iRIP  (iRIP solver, %s closure, c dt = dx)\n", o5 ? "o5" : "box");
+    else if (solver == Solver::IRip) std::fprintf(f, "VLPL-iRIP  (iRIP solver, %s closure, c dt = dx)\n", order6 ? "order6" : o5 ? "o5" : "box");
     else std::fprintf(f, "VLPL-RIP  (RIP-CC solver, c dt = dx)\n");
     if (flat) std::fprintf(f, "  geometry cartesian2d: one z cell, totals per slab dz = %.4g (1/k0)\n", h[2]);
     std::fprintf(f, "  grid %d x %d x %d, h = %.4g %.4g %.4g (1/k0), dt = %.4g, steps = %ld, ranks = %d\n",
@@ -1505,7 +1512,7 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
     }
     comm.decompose(dom, want);
     fields = new Fields(dom);
-    fields->o5 = c.o5;
+    fields->o5 = c.o5; fields->order6 = c.order6;
     if (c.x_abs_cells > 0) {                       // O3: kappa as the RZ layer, a wave crossing it twice is damped by R0
         if (c.window.enabled || !c.file_lasers.empty())
             throw std::runtime_error("grid.boundary_x = absorbing: not with a moving window or a laser file (they enter through the left edge)");
@@ -1522,7 +1529,7 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
             else if (s.q != 0 && s.mobile) { split_set[i] = 2; rest = true; }
         }
         for (int k = 0; k < (rest ? 3 : 2); ++k) {
-            split_f[k] = std::make_unique<Fields>(dom); split_f[k]->o5 = c.o5; split_f[k]->xabs = fields->xabs;
+            split_f[k] = std::make_unique<Fields>(dom); split_f[k]->o5 = c.o5; split_f[k]->order6 = c.order6; split_f[k]->xabs = fields->xabs;
         }
     }
     if (c.free_space) free_space = std::make_unique<FreeSpace>(dom, &comm);   // decision 127
@@ -1534,69 +1541,8 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
     if (!c.media.empty() || c.hybrid.on) setup_medium();   // O7 (after the pml: its layers must stay free of media)
     if (c.hybrid.on) {                                 // decision 132: the markers carry the Drude medium
         if (restart_step >= 0) throw std::runtime_error("hybrid: no restart yet (decision 132)");
-        hybrid = std::make_unique<Hybrid>();
-        hybrid->lambda0 = c.lambda0;
-        hybrid->seed = c.seed;
-        if (c.mover_implicit && c.filter_passes > 0) {   // decision 137: the force from T^t E (option 2), the medium filtered (2b)
-            hybrid->fpass = c.filter_passes;
-            medium->set_filter(dom, c.filter_passes);
-        }
-        if (c.hybrid.motional) {                       // decision 138
-            if (medium->filt > 0) throw std::runtime_error("hybrid.motional: not yet with numerics.filter_passes > 0 (decision 138)");
-            medium->set_motional(dom);
-            medium->mform = c.hybrid.motional_form;
-        }
-        HybridSampler sample;
-        if (!c.hybrid.pstate.empty())                  // the dense part of the plasma state file (plasma_state.cpp)
-            sample = [this](const double* p, HybridPoint& o) { return plasma_state_hybrid_point(*this, p, o); };
-        hybrid->setup(dom, comm, *medium, c.hybrid, sample);
-        if (!c.hybrid.pstate.empty()) {                // return_density: the species that take the particles of a marker
-            for (size_t i = 0; i < c.species.size(); ++i) {
-                if (c.species[i].pstate == "electrons") hybrid->pic_e = int(i);
-                if (c.species[i].pstate == c.hybrid.pstate) { hybrid->pic_i = int(i); hybrid->zmax = c.species[i].ion.zmax; }
-                for (size_t k = 0; k < c.hybrid.kinds.size(); ++k)   // decision 140: the ion species of every kind
-                    if (c.species[i].pstate == c.hybrid.kinds[k].pstate) { hybrid->kinds[k].pic_i = int(i); hybrid->kinds[k].zmax = c.species[i].ion.zmax; }
-            }
-            bool all = hybrid->pic_e >= 0 && hybrid->pic_i >= 0;
-            for (const HybridKind& K : hybrid->kinds) all = all && K.pic_i >= 0;
-            if (c.hybrid.return_density > 0 && !all)
-                throw std::runtime_error("hybrid.return_density: needs the plasma_state electrons and the ion species of every kind");
-        }
-        medium_wp2_max = std::max(medium_wp2_max, comm.allreduce_max(hybrid->wp2max));
-        double nm = double(hybrid->mk.size());
-        comm.allreduce_sum(&nm, 1);
-        if (!c.hybrid.pstate.empty()) {                // per marker: the largest n_e, Z, sound speed
-            const std::vector<double> te = hybrid->mk.get(hybrid->ste), ti = hybrid->mk.get(hybrid->sti), zb = hybrid->mk.get(hybrid->szb);
-            double mx[3] = {0, 0, 0};
-            for (size_t p = 0; p < zb.size(); ++p) {
-                mx[0] = std::max(mx[0], zb[p]);
-                mx[1] = std::max(mx[1], c.hybrid.gamma * (zb[p] * te[p] + ti[p]) / (c.hybrid.M + zb[p]));
-                mx[2] = std::max(mx[2], te[p]);
-            }
-            for (double& x : mx) x = comm.allreduce_max(x);
-            const double cs = std::sqrt(mx[1]), wp = std::sqrt(medium_wp2_max);
-            if (comm.rank == 0)
-                std::printf("  hybrid: %.0f markers from %s above n_e = %g n_c: largest wp^2 %g n_c (omega_p dt %.3g), Z <= %g, "
-                            "T_e <= %g eV, M %g m_e, nu %g, gamma %g, every %d steps; largest c_s %.3e c, c_s dt_h / dx %.3g\n",
-                            nm, c.pstate.path.c_str(), c.hybrid.switch_density, medium_wp2_max, wp * dom.dt(), mx[0], mx[2] * 510998.95,
-                            c.hybrid.M, c.hybrid.nu, c.hybrid.gamma, c.hybrid.every, cs, cs * c.hybrid.every * dom.dt() / dom.h[0]);
-        } else if (comm.rank == 0) {
-            const HybridConfig& h = c.hybrid;
-            const double cs = std::sqrt(h.gamma * (h.Z * h.Te + h.Ti) / (h.M + h.Z));
-            std::printf("  hybrid: %.0f markers, n_e %g n_c (omega_p dt %.3g), Z %g, M %g m_e, T_e %g eV, T_i %g eV, nu %g, gamma %g, "
-                        "every %d steps; c_s %.3e c, c_s dt_h / dx %.3g\n", nm, h.ne, std::sqrt(h.ne) * dom.dt(), h.Z, h.M, h.Te * 510998.95,
-                        h.Ti * 510998.95, h.nu, h.gamma, h.every, cs, cs * h.every * dom.dt() / dom.h[0]);
-        }
-        if (c.hybrid.kinds.size() > 1 && comm.rank == 0)   // decision 140
-            for (size_t k = 0; k < c.hybrid.kinds.size(); ++k)
-                std::printf("  hybrid kind %zu (%s): %s M %g m_e%s%s\n", k, c.hybrid.kinds[k].name.c_str(), c.hybrid.kinds[k].element.c_str(),
-                            c.hybrid.kinds[k].M, c.hybrid.kinds[k].pstate.empty() ? "" : ", plasma_state ", c.hybrid.kinds[k].pstate.c_str());
-        if (c.hybrid.ionization && comm.rank == 0)
-            std::printf("  hybrid ionization: %s (Z <= %d), thermal impact by the markers' electrons (RBEB, Maxwell-Juttner)%s%s\n",
-                        c.hybrid.element.c_str(), hybrid->zmax, c.hybrid.collisions ? " and by the PIC electrons" : "",
-                        c.hybrid.switch_atoms > 0 ? "; markers also where n_i >= switch_atoms" : "");
-        else if (c.hybrid.switch_atoms > 0 && comm.rank == 0)
-            std::printf("  hybrid: markers also where n_i >= switch_atoms = %g n_c (no ionization: their Z stays)\n", c.hybrid.switch_atoms);
+        held = c.pstate.hold > 0;
+        setup_hybrid();
     }
     if (c.side.on) {                                   // the incident plane wave: no periodic image during the run
         double diag = 0;
@@ -1670,6 +1616,76 @@ Simulation::Simulation(const Config& c, Comm& cm) : cfg(c), comm(cm) {
     // global deposit does not, and on the GPU the host sort cost 1.9 of 2.5 s (fourth GPU check)
     sort_every = c.sort_every >= 0 ? c.sort_every : (tiled_deposit || box_deposit ? 1 : 0);
     if (sort_every > 0) pipeline.add(std::make_unique<TileSort>());
+}
+
+// The fluid markers (decision 132) from the profile or the plasma state file, and their medium. Called again at the end of a held
+// start (plasma_state.hold): then the markers above the switch only.
+void Simulation::setup_hybrid() {
+    const Config& c = cfg;
+    hybrid = std::make_unique<Hybrid>();
+    hybrid->lambda0 = c.lambda0;
+    hybrid->seed = c.seed;
+    hybrid->order = c.order;
+    if (c.mover_implicit && c.filter_passes > 0) {   // decision 137: the force from T^t E (option 2), the medium filtered (2b)
+        hybrid->fpass = c.filter_passes;
+        medium->set_filter(dom, c.filter_passes);
+    }
+    if (c.hybrid.motional) {                       // decision 138
+        if (medium->filt > 0) throw std::runtime_error("hybrid.motional: not yet with numerics.filter_passes > 0 (decision 138)");
+        medium->set_motional(dom);
+        medium->mform = c.hybrid.motional_form;
+    }
+    HybridSampler sample;
+    if (!c.hybrid.pstate.empty())                  // the dense part of the plasma state file (plasma_state.cpp)
+        sample = [this](const double* p, HybridPoint& o) { return plasma_state_hybrid_point(*this, p, o); };
+    hybrid->setup(dom, comm, *medium, c.hybrid, sample);
+    if (!c.hybrid.pstate.empty()) {                // return_density: the species that take the particles of a marker
+        for (size_t i = 0; i < c.species.size(); ++i) {
+            if (c.species[i].pstate == "electrons") hybrid->pic_e = int(i);
+            if (c.species[i].pstate == c.hybrid.pstate) { hybrid->pic_i = int(i); hybrid->zmax = c.species[i].ion.zmax; }
+            for (size_t k = 0; k < c.hybrid.kinds.size(); ++k)   // decision 140: the ion species of every kind
+                if (c.species[i].pstate == c.hybrid.kinds[k].pstate) { hybrid->kinds[k].pic_i = int(i); hybrid->kinds[k].zmax = c.species[i].ion.zmax; }
+        }
+        bool all = hybrid->pic_e >= 0 && hybrid->pic_i >= 0;
+        for (const HybridKind& K : hybrid->kinds) all = all && K.pic_i >= 0;
+        if (c.hybrid.return_density > 0 && !all)
+            throw std::runtime_error("hybrid.return_density: needs the plasma_state electrons and the ion species of every kind");
+    }
+    medium_wp2_max = std::max(medium_wp2_max, comm.allreduce_max(hybrid->wp2max));
+    double nm = double(hybrid->mk.size());
+    comm.allreduce_sum(&nm, 1);
+    if (!c.hybrid.pstate.empty()) {                // per marker: the largest n_e, Z, sound speed
+        const std::vector<double> te = hybrid->mk.get(hybrid->ste), ti = hybrid->mk.get(hybrid->sti), zb = hybrid->mk.get(hybrid->szb);
+        double mx[3] = {0, 0, 0};
+        for (size_t p = 0; p < zb.size(); ++p) {
+            mx[0] = std::max(mx[0], zb[p]);
+            mx[1] = std::max(mx[1], c.hybrid.gamma * (zb[p] * te[p] + ti[p]) / (c.hybrid.M + zb[p]));
+            mx[2] = std::max(mx[2], te[p]);
+        }
+        for (double& x : mx) x = comm.allreduce_max(x);
+        const double cs = std::sqrt(mx[1]), wp = std::sqrt(medium_wp2_max);
+        if (comm.rank == 0)
+            std::printf("  hybrid: %.0f markers from %s above n_e = %g n_c: largest wp^2 %g n_c (omega_p dt %.3g), Z <= %g, "
+                        "T_e <= %g eV, M %g m_e, nu %g, gamma %g, every %d steps; largest c_s %.3e c, c_s dt_h / dx %.3g\n",
+                        nm, c.pstate.path.c_str(), c.hybrid.switch_density, medium_wp2_max, wp * dom.dt(), mx[0], mx[2] * 510998.95,
+                        c.hybrid.M, c.hybrid.nu, c.hybrid.gamma, c.hybrid.every, cs, cs * c.hybrid.every * dom.dt() / dom.h[0]);
+    } else if (comm.rank == 0) {
+        const HybridConfig& h = c.hybrid;
+        const double cs = std::sqrt(h.gamma * (h.Z * h.Te + h.Ti) / (h.M + h.Z));
+        std::printf("  hybrid: %.0f markers, n_e %g n_c (omega_p dt %.3g), Z %g, M %g m_e, T_e %g eV, T_i %g eV, nu %g, gamma %g, "
+                    "every %d steps; c_s %.3e c, c_s dt_h / dx %.3g\n", nm, h.ne, std::sqrt(h.ne) * dom.dt(), h.Z, h.M, h.Te * 510998.95,
+                    h.Ti * 510998.95, h.nu, h.gamma, h.every, cs, cs * h.every * dom.dt() / dom.h[0]);
+    }
+    if (c.hybrid.kinds.size() > 1 && comm.rank == 0)   // decision 140
+        for (size_t k = 0; k < c.hybrid.kinds.size(); ++k)
+            std::printf("  hybrid kind %zu (%s): %s M %g m_e%s%s\n", k, c.hybrid.kinds[k].name.c_str(), c.hybrid.kinds[k].element.c_str(),
+                        c.hybrid.kinds[k].M, c.hybrid.kinds[k].pstate.empty() ? "" : ", plasma_state ", c.hybrid.kinds[k].pstate.c_str());
+    if (c.hybrid.ionization && comm.rank == 0)
+        std::printf("  hybrid ionization: %s (Z <= %d), thermal impact by the markers' electrons (RBEB, Maxwell-Juttner)%s%s\n",
+                    c.hybrid.element.c_str(), hybrid->zmax, c.hybrid.collisions ? " and by the PIC electrons" : "",
+                    c.hybrid.switch_atoms > 0 ? "; markers also where n_i >= switch_atoms" : "");
+    else if (c.hybrid.switch_atoms > 0 && comm.rank == 0)
+        std::printf("  hybrid: markers also where n_i >= switch_atoms = %g n_c (no ionization: their Z stays)\n", c.hybrid.switch_atoms);
 }
 
 Simulation::~Simulation() {
@@ -2022,9 +2038,10 @@ void Simulation::init(const std::string& restart) {
         qed_register(*this, i);                    // spin s0 s1 s2, id, chi; photon attributes (qed.hpp)
         decay_register(*this, i);                  // id of a decaying species (decay.hpp, decision 135)
         if (cfg.species[i].t_start > 0) delayed = true;
-        else if (restart.empty()) load_species(i);
+        else if (restart.empty() && !held) load_species(i);   // held start: loaded at the release (held_start.cpp)
     }
-    if (cfg.pstate.on && restart.empty()) plasma_state_finish(*this);   // collective: report, the file block freed
+    if (held) pipeline.add(make_held_start_operator());
+    if (cfg.pstate.on && restart.empty() && !held) plasma_state_finish(*this);   // collective: report, the file block freed
     if (delayed) pipeline.add(std::make_unique<DelayedLoad>());
     bool ionizable = false;
     for (const SpeciesConfig& sc : cfg.species) ionizable = ionizable || sc.ion.on;

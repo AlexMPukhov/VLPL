@@ -3,6 +3,27 @@
 Updated: 2026-11-14 (Phase 3: binary collisions and impact ionization, decision 94; RZ metal depending on phi, block metal, and the axis cut numerics.rz_axis_cut, decision 103; structure runs in Cart3D: embedded metal, quadrupoles, openPMD beams, wake diagnostics, decision 102; Phase 1 exit benchmark: emittance of the Fig. 4 beam, `bench/emittance/`, decision 98; exact discrete steady-state self-field init for RIP-CC, the default, decision 99; LASY laser files in RZ, 2D and the boosted frame, decision 97; Breit-Wheeler pairs, decision 96; beam self-field clamped per mode, decision 95; Phase 4 started: spin-resolved QED, decision 93; current filter binomial by default and exact window entry, decision 91; field ionization in the boosted frame, decision 90; boosted-frame antenna, decision 89; boosted frame, decision 87; code renamed VLPL, formerly RIP-PIC, decision 88; Phase 3 started: field ionization, decision 86; O7 linear media and model = bound, decisions 84, 85; RZ embedded metal, decision 83). Phase 1 (production core) of `docs/ROADMAP.md`; Phase 0 done except multi-GPU.
 
 ## Works (tested)
+- The automatic Coulomb logarithm does not count the flow of the plasma as temperature (branch log-flow, 2026-12-25, decision 160;
+  docs/specs/collisions.md). Changes every run with coulomb_log = 0 (perez) whose ions flow with m v^2 / 3 > T_i. Test C11.
+- Skill `vlpl-simulation`, step for a strong laser (branch skill-seed, accepted on 2026-12-26): about 30 cells per wavelength in plasma for a0 >= 5
+  (bubble field, RZ, a0 5 / 10 / 20: error 0.3 / 0.7 / 1.5 % at 30 cells, 2.5 / 6 / 10 % at 16). It replaces the rule of >= 3 a0 cells, which is kept
+  for electrons that stay in the laser wave (vacuum: 42 % too little energy at a0 17.4, 20 cells). Not measured: direct laser acceleration in
+  long thin channels, a0 > 20. `vlpl_numbers.py` takes 30 cells for a0 >= 5. Noise test: small electron temperature and two seeds.
+- Skill `vlpl-simulation`: strong laser pulses in foams (branch skill-strong-laser, 2026-12-25): modes and angles, target length, what leaves the target.
+- Held start (branch laser-hold, 2026-12-25, decision 159; docs/specs/plasma_state.md "Held start"): `plasma_state.hold`, the laser wave is in
+  the plasma when the particles start; cartesian2d, s polarization, implicit mover, hybrid. Test P12 against the wave equation.
+  Not for p polarization and RZ.
+- The logarithm of the hydro codes as an option (branch multifs-log, 2026-12-25, decision 158; docs/specs/collisions.md, hybrid.md):
+  `coulomb_log_form = multifs` in electron-ion `collisions` blocks and in `hybrid`; default perez. Tests C8b, C10, H6e.
+- Electrons between the medium of the markers and the particles (branch marker-return-electrons, 2026-12-24, decision 157;
+  docs/specs/hybrid.md): `hybrid.electron_return`, on by default with return_density. Removes the cold charge that the return current
+  left at the front of the markers. Test P11.
+- Markers collide as the particles do (branch marker-ei-pair-cap, 2026-12-24, decisions 155, 156; docs/specs/hybrid.md): the cap v / r_a of the
+  electron-ion heat exchange acts on every electron, and spitzer takes the Coulomb logarithm of the binary collisions (ion screening).
+  Changes the results of existing decks with spitzer. Tests H6d, H11a, H11e; uniform Al boxes against particles.
+- Markers: electron-ion heat exchange and electron heat conduction (branch marker-ei-exchange, 2026-12-24, decision 154;
+  docs/specs/hybrid.md): `hybrid.ei_exchange`, `heat_conduction`, `heat_flux_limit`, on by default with spitzer | lee_more. test_hybrid_heat
+  (H11a-d), FT1 with the exchange, tests/mpi_grid.sh hheat.
 - Boosted runs with the laser antenna, a current filter and ionization or QED: the laser was filtered (too weak by 2 - 5 % in
   energy per pass), corrected (branch safe-defaults, 2026-12-22, decision 149).
 - Safe defaults, warnings and the energy balance (branch safe-defaults, 2026-12-22, decision 148; docs/specs/safety.md):

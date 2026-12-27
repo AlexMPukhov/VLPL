@@ -167,7 +167,8 @@ void Writer::open(const std::string& path) {
     if (s_.dom.solver == Solver::Yee) h5::attr(meshes_, "fieldSolver", "Yee");
     else if (s_.dom.solver == Solver::IRip) {
         h5::attr(meshes_, "fieldSolver", "other");
-        h5::attr(meshes_, "fieldSolverParameters", s_.cfg.o5 ? "iRIP, o5 closure (implicit RIP-CC with time-averaged Ex, Bx, oblique dispersion corrected; c dt = dx)"
+        h5::attr(meshes_, "fieldSolverParameters", s_.cfg.order6 ? "iRIP, order6 closure (implicit RIP-CC with time-averaged Ex, Bx, oblique dispersion corrected to sixth order; c dt = dx)"
+                                                               : s_.cfg.o5 ? "iRIP, o5 closure (implicit RIP-CC with time-averaged Ex, Bx, oblique dispersion corrected; c dt = dx)"
                                                                : "iRIP, box closure (implicit RIP-CC with time-averaged Ex, Bx; c dt = dx)");
     } else {
         h5::attr(meshes_, "fieldSolver", "other");

@@ -14,10 +14,12 @@
 //   P5: laser.envelope = plasma_state: a0, waist, focus from the file; the envelope against the history; the field against
 //      the built-in Gaussian laser of the same pulse; refused decks.
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <functional>
 #include <string>
 #include "common.hpp"
+#include <random>
 #include "sim.hpp"
 #ifdef RIP_HDF5
 #include "h5.hpp"
@@ -589,6 +591,150 @@ output { dir = out_plasma_state_ret
     }
 }
 
+// P11 (decision 157): electrons between the medium and the particles (Hybrid::return_electrons), called directly. The markers of the
+// analytic state (n_e >= 2 n_c, T_e = 100 eV; return_density = 3) and a polarization P_x = A between two columns of nodes: a charge at
+// rest of -q at the left column (markers with 2 - 3 n_c, or none) and +q at the right one (more than 3 n_c on the axis). PIC
+// electrons of 10 eV and 10 keV lie around the right column. References: the charge density of particles and medium is the same
+// before and after (so the field may stay as it is), the sum of energy and momentum of particles and markers too; the electrons
+// that leave have the markers' temperature; only cold electrons are taken up, not more than the charge there.
+void p11(Comm& comm) {
+    write_state(comm, "ps_er.h5", {{"z", -2, 0.1, 41}, {"x", -2, 0.1, 41}}, false);
+    Config c = deck(R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 120
+  ny = 60
+  dx = 0.05 um
+  dy = 0.1 um
+  boundary_x = open
+  t_end = 0.1 fs }
+numerics { solver = irip
+  shape = 2 }
+plasma_state { file = ps_er.h5
+  x_origin = 3 um
+  y_origin = 3 um }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 2
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 2
+  ppc_y = 2 }
+hybrid { plasma_state = Al
+  element = Al
+  switch_density = 2
+  return_density = 3
+  ppc_x = 4
+  ppc_y = 4 }
+output { dir = out_plasma_state_er
+  every = 0 }
+)");
+    Simulation s(c, comm);
+    s.init();
+    Hybrid& H = *s.hybrid;
+    Medium& M = *s.medium;
+    const Domain& d = s.dom;
+    Species& el = s.species[1];
+    const double dV = d.cell_volume(), q = 1.4, mc2 = 510998.95;
+    const int g0 = 78, g1 = 90;                        // P_x = q dx on the nodes g0 < i <= g1: charge -q at g0 + 1/2, +q at g1 + 1/2
+    std::vector<double> pol(M.P[0].host().size(), 0.0);
+    double tot[2] = {0, 0};                            // the charge at the two columns
+    for (int k = 0; k < d.n[2]; ++k)
+        for (int j = 0; j < d.n[1]; ++j)
+            for (int i = 0; i < d.n[0]; ++i) {
+                const long gi = d.off[0] + i;
+                if (gi > g0 && gi <= g1) pol[M.P[0].idx(i, j, k)] = q * d.h[0];
+                if (gi == g0) tot[0] += q * dV;
+                if (gi == g1) tot[1] += q * dV;
+            }
+    M.P[0].upload(pol);
+    {                                                  // electrons around the right column: every second one cold (10 eV), the others 10 keV
+        std::vector<double> h[Species::NC];
+        std::mt19937_64 g(77);
+        std::uniform_real_distribution<double> U(0.0, 1.0);
+        std::normal_distribution<double> G(0.0, 1.0);
+        for (int t = 0; t < 4000; ++t) {
+            const double x = (g1 - 1 + 3 * U(g)) * d.h[0], y = 60 * U(g) * d.h[1], T = (t % 2 ? 1e4 : 10.0) / mc2, st = std::sqrt(T);
+            const double u[3] = {st * G(g), st * G(g), st * G(g)};
+            if (x < d.lo(0) || x >= d.lo(0) + d.n[0] * d.h[0] || y < d.lo(1) || y >= d.lo(1) + d.n[1] * d.h[1]) continue;
+            const double v[Species::NC] = {x, y, d.lo(2) + 0.5 * d.h[2], u[0], u[1], u[2], 0.15 * dV};
+            for (int r = 0; r < Species::NC; ++r) h[r].push_back(v[r]);
+        }
+        el.append(h);
+    }
+    auto totals = [&](double t[4]) {                   // energy and momentum of the electrons and the markers
+        double kin, th, p[3];
+        H.sums(kin, th, p);
+        t[0] = kin + th + el.kinetic_energy();
+        const auto W = el.get(Species::W);
+        for (int a = 0; a < 3; ++a) {
+            const auto u = el.get(Species::UX + a);
+            for (size_t i = 0; i < u.size(); ++i) p[a] += W[i] * el.m * u[i];
+            t[1 + a] = p[a];
+        }
+        comm.allreduce_sum(t, 4);
+    };
+    double a[4], b[4];
+    totals(a);
+    s.compute_rho();
+    const std::vector<double> r0 = s.fields->rho.host();
+    const double n0 = gsum(comm, double(el.size()));
+    const auto w0 = el.get(Species::W);
+    double sw0 = 0;
+    for (double w : w0) sw0 += w;
+    H.return_electrons(d, comm, M, el, 1, 0.1, true);
+    totals(b);
+    s.compute_rho();
+    const std::vector<double> r1 = s.fields->rho.host();
+    double dr = 0, rm = 0, qs = 0;
+    const std::vector<double> qh = M.qs.host();
+    for (int k = 0; k < d.n[2]; ++k)
+        for (int j = 0; j < d.n[1]; ++j)
+            for (int i = 0; i < d.n[0]; ++i) {
+                const size_t ix = s.fields->rho.idx(i, j, k);
+                dr = std::max(dr, std::abs(r1[ix] - r0[ix])); rm = std::max(rm, std::abs(r0[ix]));
+                qs += qh[M.qs.idx(i, j, k)] * dV;
+            }
+    dr = comm.allreduce_max(dr); rm = comm.allreduce_max(rm); qs = gsum(comm, qs);
+    comm.allreduce_sum(tot, 2);
+    double sw1 = 0;
+    for (double w : el.get(Species::W)) sw1 += w;
+    const double dn = gsum(comm, sw1 - sw0);
+    check("P11 electrons between medium and particles: the charge density of both together does not change", dr < 1e-11 * rm, fmt("%.1e", dr / rm));
+    check("P11: energy and momentum of particles + markers", std::abs(b[0] / a[0] - 1) < 1e-12 && std::abs(b[1] - a[1]) + std::abs(b[2] - a[2]) + std::abs(b[3] - a[3]) < 1e-11 * std::abs(a[1]),
+          fmt("%.1e, %.1e", b[0] / a[0] - 1, (std::abs(b[1] - a[1]) + std::abs(b[2] - a[2]) + std::abs(b[3] - a[3])) / std::abs(a[1])));
+    check("P11: electrons gained by the species = out - in = the charge the medium keeps", std::abs(dn - (H.ret_out - H.ret_in)) < 1e-11 * H.ret_out && std::abs(qs - dn) < 1e-11 * H.ret_out,
+          fmt("out %.6f, in %.6f", H.ret_out, H.ret_in) + fmt(", qs - (out - in) = %.1e", qs - dn));
+    // the noise left at a node with markers: return_density / sqrt(ppc) = 0.75 n_c plus less than one pair (0.1875 n_c)
+    check("P11: the charge at the front leaves the medium up to the noise threshold", H.ret_out > 0.4 * tot[0] && H.ret_left < 60 * 0.9375 * dV && std::abs(H.ret_out + H.ret_left - tot[0]) < 1e-11 * tot[0],
+          fmt("out %.3f, left %.3f of the charge", H.ret_out / tot[0], H.ret_left / tot[0]));
+    check("P11: taken up: cold electrons only, below the charge of the column", H.ret_in > 0 && H.ret_in < tot[1] && H.ret_ein / H.ret_in * mc2 < 20,
+          fmt("%.3f of the charge, mean energy %.1f eV", H.ret_in / tot[1], H.ret_ein / H.ret_in * mc2));
+    (void)n0;
+    // the temperature: 20 more exchanges with a new charge each, the markers set back to 100 eV; pairs within 0.5 um of the axis
+    double e2[2] = {0, 0};
+    for (int t = 0; t < 20; ++t) {
+        std::vector<double> pt = pol;
+        for (double& v : pt) v *= 1 + 0.3 * (t + 1);   // 0.42 n_c each: below the limit of a quarter of the heat of the markers
+        M.P[0].upload(pt);
+        H.mk.set(H.ste, std::vector<double>(H.mk.size(), TE / mc2));
+        el.resize(0);                                  // only the new electrons
+        H.return_electrons(d, comm, M, el, 2 + t, 0.1, true);
+        const auto Y = el.get(Species::Y), W = el.get(Species::W);
+        std::vector<double> u[3] = {el.get(Species::UX), el.get(Species::UY), el.get(Species::UZ)};
+        for (size_t p = 0; p < W.size(); ++p) {
+            if (std::abs(Y[p] / (2 * M_PI) * 0.8 - 3) > 0.5) continue;
+            const double u2 = u[0][p] * u[0][p] + u[1][p] * u[1][p] + u[2][p] * u[2][p];
+            e2[0] += W[p] * u2 / (std::sqrt(1 + u2) + 1); e2[1] += W[p];
+        }
+    }
+    comm.allreduce_sum(e2, 2);
+    const double T = e2[1] > 0 ? e2[0] / e2[1] / 1.5 * mc2 : 0;
+    check("P11: temperature of the electrons that leave = the markers' 100 eV (10 %)", std::abs(T / TE - 1) < 0.1, fmt("%.1f eV from %.0f electrons", T, e2[1] / (0.5 * 3 * dV / 16)));
+}
+
 // P3: Cart3D, mix (small box)
 void p3(Comm& comm) {
     write_state(comm, "ps_3d.h5", {{"z", -1, 0.1, 21}, {"x", -1, 0.2, 11}, {"y", -1, 0.2, 11}}, false);
@@ -941,6 +1087,185 @@ output { dir = out_plasma_state_hy10
           fmt("Al %.1e", v[4] / v[0] - 1) + fmt(", C %.1e", v[5] / v[1] - 1) + fmt(", e %.1e", v[6] / v[3] - 1) + fmt(", p_x %.1e", dp));
 }
 
+// P12: held start (plasma_state.hold). A planar Al layer: n_e rises exponentially from 0.02 n_c to 4 n_c over 2 um, then flat; the
+// laser of constant intensity from the cut on (1e14 W/cm^2). (a) At the release the time-averaged E_z^2 and the heat rate of the
+// held plasma = the solution of the wave equation E'' + (1 - n / (1 + i nu)) E = 0 on the same profile (RK4 here, independent of the code).
+// (b) The current of the loaded electrons plus the markers' medium = the current of the medium before. (c) After the release the wave
+// goes on: E_z over the next periods = the run that stays held (collisionless medium, electrons cold), and without the velocity of
+// the electrons (their drift removed) it does not. (d) Refused decks.
+const double P12_L = 2.0, P12_N0 = 0.02, P12_N1 = 4.0;        // um, n_c
+double n12(double z) { return z < -2 || z > 1.5 ? 0.0 : P12_N0 * std::exp(std::log(P12_N1 / P12_N0) * std::min(1.0, (z + 2) / P12_L)); }
+void write_p12(const std::string& path) {
+    h5::Id f = h5::create_file(path);
+    for (auto kv : {std::make_pair("openPMD", "1.1.0"), std::make_pair("basePath", "/data/%T/"), std::make_pair("meshesPath", "meshes/"),
+                    std::make_pair("iterationEncoding", "fileBased"), std::make_pair("iterationFormat", "state_%T.h5")})
+        h5::attr(f, kv.first, kv.second);
+    h5::attr(f, "openPMDextension", 0u);
+    h5::Id it = h5::group(f, "data/0");
+    h5::attr(it, "time", 0.0); h5::attr(it, "dt", 0.0); h5::attr(it, "timeUnitSI", 1.0);
+    {
+        h5::Id g = h5::group(it, "laserHistory");
+        const std::vector<double> t{0, 1e-12}, I{1e18, 1e18};
+        h5::Id ts = h5::dataset<double>(g, "time", {2}), is = h5::dataset<double>(g, "intensity", {2});
+        h5::write(ts.get(), t.data(), {0}, {2}); h5::attr(ts, "unitSI", 1.0);
+        h5::write(is.get(), I.data(), {0}, {2}); h5::attr(is, "unitSI", 1.0);
+        h5::attr(g, "peakIntensity", 1e18); h5::attr(g, "wavelength", LAM); h5::attr(g, "waist", 1e-3); h5::attr(g, "focus", -2e-6);
+    }
+    h5::Id me = h5::group(it, "meshes");
+    const int n = 1401;                                // -2 .. 1.5 um, 2.5 nm
+    auto put = [&](const std::string& name, std::function<double(double)> fn, std::vector<double> ud, double usi) {
+        std::vector<double> v(n);
+        for (int i = 0; i < n; ++i) v[size_t(i)] = fn(-2 + 0.0025 * i);
+        h5::Id ds = h5::dataset<double>(me, name, {hsize_t(n)});
+        h5::write(ds.get(), v.data(), {0}, {hsize_t(n)});
+        h5::attr(ds, "geometry", "cartesian"); h5::attr(ds, "dataOrder", "C"); h5::attr(ds, "axisLabels", std::vector<std::string>{"z"});
+        h5::attr(ds, "gridSpacing", std::vector<double>{0.0025}); h5::attr(ds, "gridGlobalOffset", std::vector<double>{-2.0});
+        h5::attr(ds, "gridUnitSI", 1e-6); h5::attr(ds, "timeOffset", 0.0);
+        ud.resize(7, 0.0); h5::attr(ds, "unitDimension", ud);
+        h5::attr(ds, "unitSI", usi); h5::attr(ds, "position", std::vector<double>{0.0});
+    };
+    const double nc = nc_si();
+    put("Al_density", [&](double z) { return n12(z) / 10 * nc; }, {-3}, 1.0);
+    put("Al_charge_state", [](double) { return 10.0; }, {}, 1.0);
+    put("T_e", [](double) { return 0.0; }, {0, 0, 0, 0, 1}, 11604.518);
+    put("T_i", [](double) { return 0.0; }, {0, 0, 0, 0, 1}, 11604.518);
+}
+std::string deck12(double nu, const std::string& hold, const std::string& tend) {
+    return R"(
+grid { geometry = cartesian2d
+  lambda0 = 0.8 um
+  nx = 300
+  ny = 8
+  dx = 0.02 um
+  dy = 0.05 um
+  boundary_x = open
+  t_end = )" + tend + R"( }
+numerics { solver = irip
+  mover = implicit
+  shape = 3 }
+plasma_state { file = ps_p12.h5
+  x_origin = 4 um
+  hold = )" + hold + R"( }
+laser { envelope = plasma_state
+  polarization = z }
+species Al { element = Al
+  plasma_state = Al
+  ppc_x = 4
+  ppc_y = 2 }
+species electrons { charge = -1
+  mass = 1
+  plasma_state = electrons
+  ppc_x = 4
+  ppc_y = 2 }
+hybrid { plasma_state = Al
+  element = Al
+  switch_density = 2
+  return_density = 0
+  collisions = false
+  collision_frequency = )" + std::to_string(nu) + R"(
+  every = 100000
+  ppc_x = 4
+  ppc_y = 2 }
+output { dir = out_plasma_state_p12
+  every = 0 }
+)";
+}
+// E_z (or a medium / particle current) along x at y = 0 of the whole box
+std::vector<double> line12(Comm& comm, const Domain& d, const Field& F) {
+    std::vector<double> l(size_t(d.N[0]), 0.0);
+    const std::vector<double> h = F.host();
+    if (d.off[1] == 0) for (int i = 0; i < d.n[0]; ++i) l[size_t(d.off[0] + i)] = h[size_t(F.idx(i, 0, 0))];
+    comm.allreduce_sum(l.data(), int(l.size()));
+    return l;
+}
+void p12(Comm& comm) {
+    if (comm.rank == 0) write_p12("ps_p12.h5");
+    comm.barrier();
+    const double k0 = 2 * M_PI / 0.8, nu = 0.1;
+    {   // (a) the held wave
+        Config c = deck(deck12(nu, "200 fs", "300 fs"));
+        Simulation s(c, comm);
+        s.init();
+        const double D = s.dom.dt(), T = c.pstate.hold;
+        const long per = std::lround(2 * M_PI / D), n1 = long(std::ceil(T / D - 0.5)), n0 = n1 - 4 * per;
+        while (s.istep < n0) s.step();
+        std::vector<double> e2(300, 0.0);
+        const double q0 = s.medium->dissipated, t0 = s.t;
+        while (s.istep < n1) { s.step(); const std::vector<double> e = line12(comm, s.dom, s.fields->ez); for (int i = 0; i < 300; ++i) e2[size_t(i)] += e[size_t(i)] * e[size_t(i)] / double(4 * per); }
+        const double q = (s.medium->dissipated - q0) / (s.t - t0);
+        // wave equation from the vacuum behind the layer (outgoing wave) to the entrance
+        using C = std::complex<double>;
+        const C I(0, 1);
+        const double x1 = 5.5 * k0, x0 = 0, dx = 0.0005 * k0;
+        const int m = int(std::lround((x1 - x0) / dx));
+        C E = std::exp(I * x1), G = I * E;                 // exp(-i t): outgoing exp(i x)
+        std::vector<C> sol(size_t(m) + 1);
+        sol[size_t(m)] = E;
+        auto k2 = [&](double x) { return 1.0 - n12(x / k0 - 4) / (1.0 + I * nu); };
+        for (int i = m; i > 0; --i) {
+            const double x = x0 + i * dx, h = -dx;
+            const C a1 = G, b1 = -k2(x) * E, a2 = G + 0.5 * h * b1, b2 = -k2(x + 0.5 * h) * (E + 0.5 * h * a1);
+            const C a3 = G + 0.5 * h * b2, b3 = -k2(x + 0.5 * h) * (E + 0.5 * h * a2), a4 = G + h * b3, b4 = -k2(x + h) * (E + h * a3);
+            E += h / 6 * (a1 + 2.0 * a2 + 2.0 * a3 + a4); G += h / 6 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
+            sol[size_t(i) - 1] = E;
+        }
+        const C in = 0.5 * (E + G / I), out = 0.5 * (E - G / I);   // at x = 0
+        const double a0 = c.all_lasers()[0].a0, abs_ref = 1 - std::norm(out / in) - std::norm(sol[size_t(m)] / in);
+        double num = 0, den = 0;
+        for (int i = 20; i < 280; ++i) {               // E_z at x = i h
+            const double r = 0.5 * a0 * a0 * std::norm(sol[size_t(std::lround(i * s.dom.h[0] / dx))] / in);
+            num += std::pow(e2[size_t(i)] - r, 2); den += r * r;
+        }
+        const double A = s.dom.L(1) * s.dom.h[2], abs_code = q / (0.5 * a0 * a0 * A);
+        check("P12 held start: time-averaged E_z^2 of the held plasma = wave equation (RK4)", std::sqrt(num / den) < 0.02, fmt("rms %.2e", std::sqrt(num / den)));
+        check("P12 held start: absorbed fraction = wave equation", std::abs(abs_code / abs_ref - 1) < 0.02, fmt("%.4f vs %.4f", abs_code, abs_ref));
+        check("P12 held start: no particle before the release", gsum(comm, double(s.species[0].size() + s.species[1].size())) == 0 && s.held, "");
+    }
+    {   // (b), (c) the release: collisionless; the reference stays held
+        Config cr = deck(deck12(0.0, "290 fs", "300 fs")), c = deck(deck12(0.0, "200 fs", "300 fs"));
+        // the same light in both: the envelope is constant after the ramp
+        Simulation r(cr, comm), s(c, comm), z(c, comm);
+        r.init(); s.init(); z.init();
+        const double D = s.dom.dt();
+        const long n1 = long(std::ceil(c.pstate.hold / D - 0.5)), per = std::lround(2 * M_PI / D);
+        while (s.istep < n1) { r.step(); s.step(); z.step(); }
+        const std::vector<double> J0 = line12(comm, s.dom, s.medium->J[2]);
+        s.step(); r.step(); z.step();
+        {   // z: the drift taken away again (cold electrons: u_z is the drift alone) one step after the release
+            std::vector<double> u = z.species[1].get(Species::UZ);
+            for (double& x : u) x = 0;
+            z.species[1].set(Species::UZ, u);
+        }
+        double es = 0, ez = 0, den = 0;
+        const std::vector<double> x = s.species[1].get(Species::X);
+        const double np = gsum(comm, double(x.size()));
+        for (long k = 0; k < 6 * per; ++k) {
+            r.step(); s.step(); z.step();
+            const std::vector<double> a = line12(comm, r.dom, r.fields->ez), b = line12(comm, s.dom, s.fields->ez), cc = line12(comm, z.dom, z.fields->ez);
+            for (size_t i = 0; i < a.size(); ++i) { es += std::pow(b[i] - a[i], 2); ez += std::pow(cc[i] - a[i], 2); den += a[i] * a[i]; }
+        }
+        es = std::sqrt(es / den); ez = std::sqrt(ez / den);
+        check("P12 release: the wave goes on as in the run that stays held (6 periods); without the electrons' velocity it does not",
+              np > 0 && !s.held && r.held && es < 0.02 && ez > 5 * es, fmt("rms %.2e, without %.2e", es, ez));
+        const double g = s.gauss_drift();
+        check("P12 release: Gauss law", g < 1e-11, fmt("%.1e", g));
+        (void)J0;
+    }
+    auto refused = [&](const char* what, const std::string& text) {
+        std::string msg;
+        bool thrown = false;
+        try { deck(text); } catch (const std::exception& e) { thrown = true; msg = e.what(); }
+        check(std::string("P12 refused: ") + what, thrown && msg.find("hold") != std::string::npos, msg);
+    };
+    auto rep = [](std::string t, const std::string& a, const std::string& b) { return t.replace(t.find(a), a.size(), b); };
+    if (comm.size == 1) {
+        refused("p polarization", rep(deck12(0, "200 fs", "300 fs"), "polarization = z", "polarization = y"));
+        refused("explicit mover", rep(deck12(0, "200 fs", "300 fs"), "mover = implicit", "mover = explicit"));
+        refused("shorter than the ramp", deck12(0, "20 fs", "300 fs"));
+        refused("longer than the run", deck12(0, "200 fs", "150 fs"));
+    }
+}
+
 void test_plasma_state(Comm& comm) {
     int z[2];
     double f[2];
@@ -957,6 +1282,8 @@ void test_plasma_state(Comm& comm) {
     p7(comm);
     p8(comm);
     p10(comm);
+    p11(comm);
+    p12(comm);
     if (comm.size == 1) { p4(); p5(); }
 }
 #else

@@ -136,7 +136,7 @@ static void kinds_spitzer(Comm& comm) {
     Simulation sim(c, comm);
     sim.init();
     const double T = 280, nrl = 2.91e-6 * 4 * 10 * nccm * 5 * std::pow(T, -1.5) / w0;
-    const double code = 4 * hybrid_spitzer_nu(10, 5, 1, T / 510998.95, lam, 5.0);   // nu ~ Z n_e: Z_eff times the Z = 1 rate
+    const double code = 4 * hybrid_spitzer_nu(10, 5, 1, T / 510998.95, T / 510998.95, lam, 5.0);   // nu ~ Z n_e: Z_eff times the Z = 1 rate
     const std::vector<double> nu = sim.medium->nu[0].host();
     double dev = 0;
     for (int j = 0; j < sim.dom.n[1]; ++j)

@@ -1,5 +1,6 @@
 // Lee-More electron-ion collision frequency and conductivity of the hybrid markers (src/lee_more.hpp)
 #include "lee_more.hpp"
+#include "hybrid.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -28,8 +29,8 @@ double one_plus_fq(double q, double eta) {
 constexpr double LMIN = -6, LMAX = 8;    // ln(T / T_F) of the table (T / T_F = 0.0025 .. 3000)
 constexpr int NT = 561;
 struct Table {
-    std::vector<double> lnD, lnA;
-    Table() : lnD(NT), lnA(NT) {
+    std::vector<double> lnD, lnA, eta_;                // eta_: mu / T
+    Table() : lnD(NT), lnA(NT), eta_(NT) {
         const double g32 = 0.5 * std::sqrt(M_PI);
         for (int i = 0; i < NT; ++i) {
             const double l = LMIN + (LMAX - LMIN) * i / (NT - 1), th = std::exp(l);
@@ -40,6 +41,7 @@ struct Table {
                 if (fermi_half(m) < target) lo = m; else hi = m;
             }
             const double eta = 0.5 * (lo + hi), opf = one_plus_fq(0.5, eta), fh = fermi_half(eta);
+            eta_[i] = eta;
             lnD[i] = std::log(opf / g32);
             // A^alpha = (4/3) F_2 / ((1 + e^-eta) F_1/2^2)
             const double f2 = fd_integral(2.0, [eta](double x) { return 1.0 / (1.0 + std::exp(x - eta)); }, smax_of(eta));
@@ -100,7 +102,64 @@ double lee_more_sigma_factor(double t, double z) {
     return a * (1 - (1 - gnd) * w);
 }
 
-double hybrid_lee_more_nu(double ne, double ni, double z, double te, double ti, double lambda0, double lnl_fixed) {
+double ei_cap_factor(double x4) {
+    if (!(x4 > 0)) return 1;
+    const double x2 = std::sqrt(x4), e = std::exp(-0.5 * x2);
+    if (x2 < 0.01) return e + x2 * (1.0 / 6 - x2 / 16 + x4 / 80);   // series: the closed form loses digits
+    return e + (8 - e * (x4 + 4 * x2 + 8)) / x4;
+}
+
+double ei_cap_factor_fermi(double x4, double t) {
+    if (!(x4 > 0)) return 1;
+    const double l = std::log(std::max(t, 1e-300));
+    if (l >= LMAX) return ei_cap_factor(x4);
+    const double eta = l <= LMIN ? 1 / t : interp(table().eta_, l);
+    // energies in T: y = m v^2 / (2 T), the cap below y_c = x^2 / 2; -f'(y) = s (1 - s), s = 1 / (1 + e^(y - eta))
+    const double yc = 0.5 * std::sqrt(x4);
+    auto fe = [eta](double y) { const double q = y - eta; return q > 700 ? 0.0 : 1 / (1 + std::exp(q)); };
+    const double lo = std::max(0.0, eta - 30), hi = std::min(yc, std::max(eta, 0.0) + 30);
+    double in = 0;
+    if (hi > lo) {
+        const int N = 160;                             // Simpson, step <= 0.375; -f' is smooth on the scale 1
+        const double h = (hi - lo) / N;
+        for (int i = 0; i <= N; ++i) {
+            const double y = lo + i * h, s = fe(y);
+            in += (i == 0 || i == N ? 1.0 : (i % 2 ? 4.0 : 2.0)) * y * y * s * (1 - s);
+        }
+        in *= h / 3 / (yc * yc);
+    }
+    return (in + fe(yc)) / fe(0);
+}
+
+double hybrid_exchange_nu(bool lee, double ne, double ni, double nk, double z, double te, double ti, double lambda0, double lnl, double z2n) {
+    constexpr double RE_SI = 2.8179403262e-15, LCBAR_SI = 3.8615926796e-13;
+    if (!(ne > 0) || !(ni > 0) || !(nk > 0) || !(z > 0)) return 0;
+    const double k0 = 2 * M_PI / lambda0, kre = k0 * RE_SI, th = std::max(te, 1e-12);
+    const double ra = std::cbrt(3 * kre / nk), vt = std::sqrt(th);   // r_a^3 = 3 / (4 pi n_i), n_k / (4 pi k0 r_e) in k0^3
+    // x4 = C r_a / v_t^4 with C = 3 sqrt(pi / 2) v_t^3 nu of the collisions with these ions alone: ~ Z^2 n_k, while nu here ~ Z n_e with
+    // the electrons of all kinds of a mixture
+    const double c4 = 3 * std::sqrt(0.5 * M_PI) * ra / vt * std::min(1.0, z * nk / ne);
+    if (!lee) {
+        const double nu = hybrid_spitzer_nu(ne, ni, z, te, ti, lambda0, lnl, false, z2n);
+        return nu * ei_cap_factor(c4 * nu);
+    }
+    const double vf = LCBAR_SI * k0 * std::cbrt(3 * M_PI * M_PI * ne / (4 * M_PI * kre)), t = th / (0.5 * vf * vf);
+    const double nu = hybrid_lee_more_nu(ne, ni, z, te, ti, lambda0, lnl, false) * lee_more_sigma_factor(t, z);
+    return nu * ei_cap_factor_fermi(c4 * nu * lee_more_degeneracy(t), t);
+}
+
+double heat_conduction_factor(double z) {
+    const double x = std::max(z, 0.1);
+    return 128.0 / (3.0 * M_PI) * (x + 0.2293) / (x + 4.211);
+}
+
+double lee_more_kappa_factor(double t, double z) {
+    const double w = std::min(1.0, std::max(0.0, (lee_more_a_alpha(t) - 1) / (32.0 / (3.0 * M_PI) - 1)));
+    const double deg = M_PI * M_PI / 3.0;
+    return deg + (heat_conduction_factor(z) - deg) * w;
+}
+
+double hybrid_lee_more_nu(double ne, double ni, double z, double te, double ti, double lambda0, double lnl_fixed, bool cap) {
     constexpr double RE_SI = 2.8179403262e-15, LCBAR_SI = 3.8615926796e-13;
     if (!(ne > 0) || !(ni > 0) || !(z > 0)) return 0;
     const double k0 = 2 * M_PI / lambda0, kre = k0 * RE_SI, th = std::max(te, 1e-12);
@@ -119,6 +178,6 @@ double hybrid_lee_more_nu(double ne, double ni, double z, double te, double ti, 
     }
     const double nsp = std::sqrt(2 * M_PI) / (3 * M_PI) * z * ne * kre * lnl / std::pow(th, 1.5);
     const double ve = std::sqrt(3 * th + vf * vf);
-    const double nut = std::min(nsp / lee_more_degeneracy(th / thf), ve / ra);   // 1 / tau, mean free path >= r_a
+    const double nun = nsp / lee_more_degeneracy(th / thf), nut = cap ? std::min(nun, ve / ra) : nun;   // 1 / tau, mean free path >= r_a
     return nut / lee_more_sigma_factor(th / thf, z);                             // sigma = n e^2 tau A^alpha g_ee / m
 }

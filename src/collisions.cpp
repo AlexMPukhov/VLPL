@@ -100,6 +100,7 @@ struct Collisions {
     std::vector<CollList> lists;     // per species index
     bool debye = false;              // a block with the automatic Coulomb log
     Buf<double> debye2;              // per cell
+    Buf<double> logs;                // per cell: the logarithm of the block (coulomb_log_form = multifs)
     Buf<double> ivr;                 // RZ
     CollParams P;
     Buf<unsigned char> tmp;
@@ -189,26 +190,54 @@ SpView view_of(Species& sp, CollList& L) {
     return v;
 }
 
-// The squared Debye length per cell (Perez; as Smilei 5.1): 1 / lambda_D^2 = sum over the species of n <q>^2 / T, T = m <u^2 / gamma> / 3
-// (m c^2), at least the interatomic distance (3 / (4 pi n_max))^(1/3); 0 in empty cells.
+// The squared Debye length per cell (Perez): 1 / lambda_D^2 = sum over the species of n <q>^2 / T, at least the interatomic
+// distance (3 / (4 pi n_max))^(1/3); 0 in empty cells. T = m <u^2 / gamma> / 3 (m c^2) and n in the frame of the plasma of the cell,
+// which moves with the mean velocity weighted with m^2 w (the ions; with m w a dense relativistic bunch would shift it): a common
+// flow is not a temperature (decision 160; Smilei takes T in the lab frame). The velocity of a species relative to this frame
+// (quiver, beams) stays in its T: fast particles do not screen. The frame is estimated from the same particles, which takes the
+// fraction h = sum (m^2 w)^2 / (M_s M), M = sum m^2 w, of T away: corrected. One heavy particle in the cell tells nothing about
+// its temperature: lab frame.
 void debye_lengths(const CellMap M, const SpSet set, double kre, double* D2) {
     const double cf = 1.0 / (3 * kre);
     par_for(M.count(), [=] HD(long c) {
         const double iv = M.inv_volume(c);
+        double Mt = 0, V0 = 0, V1 = 0, V2 = 0;
+        for (int t = 0; t < set.n; ++t) {
+            const SpView& V = set.v[t];
+            for (int q = V.S[c]; q < V.S[c + 1]; ++q) {
+                const int p = V.I[q];
+                const double mw = V.m * V.m * V.w[p], a = mw / sqrt(1 + V.ux[p] * V.ux[p] + V.uy[p] * V.uy[p] + V.uz[p] * V.uz[p]);
+                Mt += mw; V0 += a * V.ux[p]; V1 += a * V.uy[p]; V2 += a * V.uz[p];
+            }
+        }
+        if (Mt > 0) { V0 /= Mt; V1 /= Mt; V2 /= Mt; }
+        const double b2 = 1 - (V0 * V0 + V1 * V1 + V2 * V2);
+        const bool frame = Mt > 0 && b2 > 1e-12;      // beyond gamma = 1e6 round-off decides: lab frame
+        const double G = frame ? 1 / sqrt(b2) : 1;
         double inv = 0, nmax = 0;
         for (int t = 0; t < set.n; ++t) {
             const SpView& V = set.v[t];
             const int a = V.S[c], e = V.S[c + 1];
             if (e <= a) continue;
+            double Ms = 0, M2 = 0;
+            for (int q = a; q < e; ++q) { const double mw = V.m * V.m * V.w[V.I[q]]; Ms += mw; M2 += mw * mw; }
+            const double h = Ms > 0 ? M2 / (Ms * Mt) : 0;
+            const bool mv = frame && !(e - a == 1 && h > 0.5);
             double dens = 0, ch = 0, T = 0;
             for (int q = a; q < e; ++q) {
                 const int p = V.I[q];
-                const double u2 = V.ux[p] * V.ux[p] + V.uy[p] * V.uy[p] + V.uz[p] * V.uz[p];
+                double x = V.ux[p], y = V.uy[p], z = V.uz[p], w = V.w[p];
+                if (mv) {
+                    const double g = sqrt(1 + x * x + y * y + z * z), vu = V0 * x + V1 * y + V2 * z, k = G * G / (G + 1) * vu - G * g;
+                    x += k * V0; y += k * V1; z += k * V2;
+                    w *= G * (g - vu) / g;            // the density in this frame
+                }
+                const double u2 = x * x + y * y + z * z;
                 const double qp = V.zs ? V.q * V.zs[p] : V.q;
-                dens += V.w[p]; ch += V.w[p] * qp; T += V.w[p] * u2 / sqrt(1 + u2);
+                dens += w; ch += w * qp; T += w * u2 / sqrt(1 + u2);
             }
             if (!(dens > 0)) continue;
-            ch /= dens; T *= V.m / (3 * dens); dens *= iv;
+            ch /= dens; T *= V.m / (3 * dens * (mv ? 1 - h : 1.0)); dens *= iv;
             inv += T == 0 ? 1e100 : dens * ch * ch / T;
             if (dens > nmax) nmax = dens;
         }
@@ -222,8 +251,31 @@ void debye_lengths(const CellMap M, const SpSet set, double kre, double* D2) {
     });
 }
 
+// coulomb_log_form = multifs: the logarithm per cell from n_e and T_e of all electrons (charge -1, mass 1) and the mean charge of
+// the ions I of the block (T_e = m <u^2 / gamma> / 3 in the lab frame, quiver and drift included: the flow of a plasma at v << v_te does not matter for electrons)
+void multifs_logs(const CellMap M, const SpSet set, const SpView I, double kre, double lc, double* L) {
+    par_for(M.count(), [=] HD(long c) {
+        const double iv = M.inv_volume(c);
+        double n = 0, T = 0, ni = 0, zi = 0;
+        for (int t = 0; t < set.n; ++t) {
+            const SpView& V = set.v[t];
+            if (V.zs || V.q != -1 || V.m != 1) continue;
+            for (int q = V.S[c]; q < V.S[c + 1]; ++q) {
+                const int p = V.I[q];
+                const double u2 = V.ux[p] * V.ux[p] + V.uy[p] * V.uy[p] + V.uz[p] * V.uz[p];
+                n += V.w[p]; T += V.w[p] * u2 / sqrt(1 + u2);
+            }
+        }
+        for (int q = I.S[c]; q < I.S[c + 1]; ++q) {
+            const int p = I.I[q];
+            ni += I.w[p]; zi += I.w[p] * (I.zs ? I.q * I.zs[p] : I.q);
+        }
+        L[c] = coll_log_multifs(n * iv, n > 0 ? T / (3 * n) : 0.0, ni > 0 ? zi / ni : 0.0, kre, lc);
+    });
+}
+
 // The collisions of one block in every cell (one thread per cell, the pairs in sequence)
-void collide_block(const CellMap M, const SpView A, const SpView B, bool intra, double dte, const CollParams P, const double* D2,
+void collide_block(const CellMap M, const SpView A, const SpView B, bool intra, double dte, const CollParams P0, const double* D2, const double* LC,
                    unsigned long long bk, double* acc, const IonArgs X) {
     par_for(M.count(), [=] HD(long c) {
         int nborn = 0;
@@ -249,6 +301,8 @@ void collide_block(const CellMap M, const SpView A, const SpView B, bool intra, 
         const double c1 = cbrt(n1), c2 = cbrt(n2), n1_23 = c1 * c1, n2_23 = c2 * c2;
         const double dtc = dte * double(ncorr) * iv;
         const double d2 = D2 ? D2[c] : 0.0;
+        CollParams P = P0;
+        if (LC) P.lnL = LC[c];                       // coulomb_log_form = multifs: one logarithm per cell
         const unsigned long long ck = ion_mix(bk ^ M.key(c));
         double out[ACC] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
         for (long i = 0; i < npairs; ++i) {
@@ -387,9 +441,9 @@ void apply_all(Simulation& s, bool force) {
         assign_ids(s.species[size_t(i)], i);
         build_list(s.species[size_t(i)], M, ion_mix(sk ^ ion_mix(0xc011ULL + (unsigned long long)i)), C.lists[size_t(i)], C.tmp);
     }
+    SpSet set;
     if (C.debye) {
         ensure(C.debye2, size_t(nc));
-        SpSet set;
         for (int i : C.used) {
             Species& sp = s.species[size_t(i)];
             if (sp.q == 0 && sp.zslot < 0) continue;
@@ -411,6 +465,12 @@ void apply_all(Simulation& s, bool force) {
         const unsigned long long bk = ion_mix(sk ^ ion_mix(0xb10cULL + k));
         const double dte = double(b.c.every) * s.dom.dt();
         const double* D2 = P.lnL > 0 ? nullptr : C.debye2.data();
+        const double* LC = nullptr;
+        if (b.c.multifs) {
+            ensure(C.logs, size_t(nc));
+            multifs_logs(M, set, sa.q == -1 && sa.zslot < 0 && sa.m == 1 ? B : A, C.P.kre, 2 * C.P.bq, C.logs.data());
+            LC = C.logs.data();
+        }
         IonArgs X;
         if (b.c.ionizing) {
             // two passes with the same random numbers: count the new electrons per cell (on a saved state), then write them
@@ -422,15 +482,15 @@ void apply_all(Simulation& s, bool force) {
             X.cnt = b.cnt.data(); X.off = b.off.data();
             save_state(sa, sb, ion, b, false);
             X.mode = 1;
-            collide_block(M, A, B, false, dte, P, D2, bk, b.acc.data(), X);
+            collide_block(M, A, B, false, dte, P, D2, LC, bk, b.acc.data(), X);
             save_state(sa, sb, ion, b, true);
             const long total = exclusive_scan(b.cnt.data(), b.off.data(), nc, C.tmp);
             ensure(b.births, size_t(5 * total + 5));
             X.B = b.births.data();
             X.mode = 2;
-            collide_block(M, A, B, false, dte, P, D2, bk, b.acc.data(), X);
+            collide_block(M, A, B, false, dte, P, D2, LC, bk, b.acc.data(), X);
             append_births(s.species[size_t(b.el)], ion, b.births.data(), total);
-        } else collide_block(M, A, B, b.a == b.b, dte, P, D2, bk, b.acc.data(), X);
+        } else collide_block(M, A, B, b.a == b.b, dte, P, D2, LC, bk, b.acc.data(), X);
     }
 }
 
@@ -504,13 +564,23 @@ std::vector<CollisionConfig> collisions_from_deck(const Deck& d, Config& c) {
         else throw std::runtime_error(b + ".quantum_bmin: hbar (hbar / 2 p*, default) or h (h / 2 p*, as Smilei 5.1)");
         if (k.coulomb_log < 0) throw std::runtime_error(b + ".coulomb_log: > 0 (fixed) or 0 (automatic)");
         if (k.every < 1) throw std::runtime_error(b + ".every: >= 1");
+        const std::string lf = d.str(b, "coulomb_log_form", "perez");
+        if (lf == "multifs") k.multifs = true;
+        else if (lf != "perez") throw std::runtime_error(b + ".coulomb_log_form: perez (default) or multifs");
+        if (k.multifs && (k.coulomb_log > 0 || k.hquantum))
+            throw std::runtime_error(b + ".coulomb_log_form = multifs: is automatic, not with coulomb_log > 0 or quantum_bmin = h");
+        int nel = 0, nion = 0;
         for (const std::string* nm : {&k.sp1, &k.sp2}) {
             const SpeciesConfig* sc = nullptr;
             for (const SpeciesConfig& x : c.species)
                 if (x.name == *nm) sc = &x;
             if (!sc) throw std::runtime_error(b + ": no species " + *nm);
             if (sc->photon) throw std::runtime_error(b + ": " + *nm + " is a photon species");
+            if (sc->q == -1 && sc->m == 1 && !sc->ion.on && !sc->ion.states) ++nel;
+            else if (sc->q > 0 || sc->ion.on || sc->ion.states) ++nion;
         }
+        if (k.multifs && (nel != 1 || nion != 1))
+            throw std::runtime_error(b + ".coulomb_log_form = multifs: an electron-ion logarithm (one species of electrons, one of ions)");
         k.ionizing = d.flag(b, "ionizing", false);
         if (k.ionizing) {
             auto find = [&](const std::string& nm) -> SpeciesConfig& {
@@ -547,6 +617,7 @@ void collisions_summary(FILE* f, const Config& c) {
         std::fprintf(f, "  collisions%s%s: %s - %s, Coulomb log %s, every %ld step(s), angles %s%s (Perez et al. 2012)%s\n",
                      k.name.empty() ? "" : " ", k.name.c_str(), k.sp1.c_str(), k.sp2.c_str(),
                      k.coulomb_log > 0 ? std::to_string(k.coulomb_log).c_str()
+                                       : k.multifs ? "of MULTI-fs"
                                        : (k.hquantum ? "automatic (quantum b_min h / 2p*, Smilei)" : "automatic"), k.every,
                      k.angle == 0 ? "Nanbu" : "Smilei 5.1 fit", k.cap ? "" : ", no low-temperature limit",
                      k.ionizing ? (", impact ionization, electrons into " + k.electrons).c_str() : "");
@@ -582,7 +653,7 @@ void collisions_register(Simulation& s) {
         C->debye = C->debye || !(k.coulomb_log > 0);
         C->blocks.push_back(std::move(b));
     }
-    if (C->debye)                                     // the Debye length from every charged species (as Smilei)
+    if (C->debye)                                     // the Debye length from every charged species
         for (size_t i = 0; i < c.species.size(); ++i)
             if (!c.species[i].photon) use[i] = 1;
     for (size_t i = 0; i < use.size(); ++i)

@@ -25,14 +25,16 @@ grid      { lambda0, nx ny nz, dx dy dz, boundary_x = periodic|open|absorbing, t
 numerics  { solver = rip_cc|yee|irip (yee: periodic boxes, cfl = 0.98; docs/specs/yee.md;
             irip: implicit RIP, no Courant limit; ranks along x, y, z (y, z only if grid.mpi_y, mpi_z are given);
             docs/specs/implicit_rip.md),
-            closure = box|o5 (box; o5 by default in RZ with a block boost, except with media, metal or the implicit mover; irip: o5 corrects the oblique dispersion, e.g. 9-35 times less phase error for
+            closure = box|o5|order6 (box; o5 by default in RZ with a block boost, except with media, metal or the implicit mover; irip: o5 corrects the oblique dispersion, e.g. 9-35 times less phase error for
             harmonics at 0.2-0.4 rad; not energy conserving, transient growth at the grid scale <= 2.15 for any
             dy / dx (the time-step term of the transverse factor is capped at k_perp c dt = 2); 2D, 3D
             (the transverse factor per mode in the y, z Fourier basis) and RZ (per radial eigenmode, also stretched
             radial grids); Cartesian: with CPML (reflection ~60 times the box closure's: 1.5e-4 at 16 cells, 1e-5 at
             32; use about 32 cells), the TFSF plane (incident grid and tfsf_incident = modes) and the side tube (plane
             wave, flying focus, background plasma), all with leakage at round-off; RZ: with the TFSF plane (decision 78);
-            decisions 72-77, docs/specs/overdense.md),
+            decisions 72-77, docs/specs/overdense.md); order6: the seven-cell closure for tightly focused harmonics,
+            Cartesian 2D / 3D: 7-30 times less phase error than o5 at order 15 and lambda0/128 (0.2-0.6 rad), transient growth
+            at the grid scale <= 3.9, not energy conserving; refused where o5 is and with a TFSF laser or side tube (decision 153),
             shape = 2 (1|2|3; default 2 since decision 148, 1 before: shape 1 heats a dense plasma on the grid; 3: Cart3D,
             no moving window; particles kept 2 cells below and 1 above an open edge),
             pusher = higuera_cary|boris, seed,
@@ -111,7 +113,7 @@ species <name> { element = N, charge_state = 0, ionization = adk, ionization_ele
                                      # docs/specs/field_ionization.md, examples/ionization_2d.deck, rz_ionization.deck);
                                      # element + charge_state without ionization: an ion of that charge and mass
 plasma_state { file, iteration (default the first), charge_states = mix|round, min_density = 0 (n_c, or cm^-3),
-               x_origin y_origin z_origin (RZ: z_origin) }
+               x_origin y_origin z_origin (RZ: z_origin), hold (a time, 2D with polarization = z) }
 species <name> { element = Al, plasma_state = Al, ionization = adk (optional), ppc_* }   # ions of a plasma state file
 species <name> { charge = -1, mass = 1, plasma_state = electrons, ppc_* }                # its electrons
                                      # the hand-over hydro -> PIC (decision 130, docs/specs/plasma_state.md): an openPMD
@@ -124,6 +126,11 @@ species <name> { charge = -1, mass = 1, plasma_state = electrons, ppc_* }       
                                      # and the axis areal density reported, dir/plasma_state.txt); every rank reads only its
                                      # block of the file; the same ppc for all plasma-state species; not with the window, the
                                      # boost, t_start; Cart3D, 2D, RZ, MPI. Check: tools/plasma_state_check.py
+                                     # hold = T (decision 159): the run starts with a prelude of the length T in which the
+                                     # whole plasma rests as a Drude medium (hybrid) while the laser builds up its standing
+                                     # wave; at t = T the particles start with the quiver velocity of this wave, and the time
+                                     # table of the laser begins (t_end includes T). Needs the block hybrid with plasma_state,
+                                     # mover = implicit, cartesian2d, polarization = z, envelope = plasma_state
 laser { envelope = plasma_state, polarization, a0, waist, focus (optional) }   # the hydro pulse continued from the cut
                                      # (decision 131, docs/specs/plasma_state.md "Laser"): the time profile is the file's
                                      # laserHistory (vacuum intensity at the focus vs time since the cut, log-linear), the
@@ -133,13 +140,15 @@ laser { envelope = plasma_state, polarization, a0, waist, focus (optional) }   #
                                      # CUDA build compiles). A dense foil needs numerics.mover = implicit (the explicit
                                      # mover heats it at an unresolved Debye length)
 collisions <name> { species1 = e, species2 = i (default species1), coulomb_log = 0 (automatic) | 5, every = 1,
-                     angle = nanbu|smilei5, low_t_cap = true, quantum_bmin = hbar|h, ionizing = false,
+                     angle = nanbu|smilei5, low_t_cap = true, quantum_bmin = hbar|h,
+                     coulomb_log_form = perez|multifs, ionizing = false,
                      ionization_electrons = e }
                                      # binary Coulomb collisions (Pérez et al. 2012, Nanbu angles, Smilei 5.1 pairing and
                                      # weights), any number of blocks; ionizing: impact ionization of the ion species (an
                                      # element and charge_state; RBEB cross-sections, NIST energies); mobile = false species
                                      # of a block are frozen (collisions only); Cart3D, 2D, RZ, MPI, GPU; dir/collisions.txt
-                                     # (decision 94, docs/specs/collisions.md, examples/collisions_2d.deck, rz_collisions.deck)
+                                     # (decision 94, docs/specs/collisions.md); coulomb_log_form = multifs: the
+                                     # automatic electron-ion log of the hydro code MULTI-fs (C10, decision 158; examples/collisions_2d.deck, rz_collisions.deck)
 analytic_laser <name> { wavelength, a0 | intensity (W/cm^2), waist, x_focus, y_focus, z_focus, direction = x | -y | vx, vy, vz,
                         polarization = z | ex, ey, ez, duration, envelope = gaussian|cos2, t_peak, cep = 0, spot (tag),
                         longitudinal = true, cutoff = 1e-5, substeps = 32 }
@@ -277,11 +286,13 @@ medium [<name>] { model = bound, atom = Rb | wavelength1, strength1[, wavelength
                                      # (atoms on n_phi angles), checkpoints (decision 85, examples/rb_gas_2d.deck, rz_rb.deck)
 hybrid { density (n_e / n_c) | ion_density (n_i / n_c), profile, element | mass (m_e; one of the two is required), charge_state = 1,
          T_e = 0, T_i = 0 (eV), collision_frequency = 0 (a warning if not given; spitzer with plasma_state), gamma = 5/3, ppc_x = ppc_y = ppc_z = 2, every = 10, force = true,
-         pressure = true, collisions = true, coulomb_log = 0, profile_every = 0, plasma_state = <ion species>,
+         pressure = true, collisions = true, coulomb_log = 0, coulomb_log_form = perez|multifs, profile_every = 0, plasma_state = <ion species>,
          switch_density, return_density = switch_density, return_density_from = all | markers, switch_atoms = 0,
          return_atoms = switch_atoms, ionization = false, recombination = false, motional = true (off, with a
          warning, with the filtered implicit mover or medium_theta),
-         motional_form = charge | dipole, motional_current = markers | grid, motional_sweeps = 10 }
+         motional_form = charge | dipole, motional_current = markers | grid, motional_sweeps = 10,
+         ei_exchange, heat_conduction (both true with collision_frequency = spitzer | lee_more, else false), heat_flux_limit = 0.1,
+         electron_return (true with return_density > 0, motional and motional_form = charge) }
 hybrid_ions <name> { element | mass, charge_state = 1, density | ion_density, profile, T_e, T_i }   # or { plasma_state, element }
                                      # decision 140: one more ion species as its own kind of markers in the one fluid
                                      # of block hybrid (same points, co-moving); hybrid.equilibrate = true: the kinds
@@ -310,15 +321,22 @@ hybrid_ions <name> { element | mass, charge_state = 1, density | ion_density, pr
                                      # plasma_state + switch_density: markers from the hydro file above the switch, PIC
                                      # particles below (P6); collisions: PIC particles with the markers' ions and electrons,
                                      # momentum and heat into the markers (H5a: NRL slowing down, H5b: exact conservation)
-                                     # collision_frequency = spitzer: nu per marker (Braginskii, NRL lnL, cap v_e / r_a; H6)
+                                     # collision_frequency = spitzer: nu per marker (Braginskii, lnL as the binary collisions of the
+                                     # particles, cap v_e / r_a; H6; coulomb_log_form = multifs: the log of the hydro code MULTI-fs, H6e)
                                      # collision_frequency = lee_more: the Lee-More conductivity (degeneracy, A^alpha, e-e collisions;
                                      # Braginskii alpha_0 for T >> T_F, the Fermi-surface rate for T << T_F; FT4; decision 143); hybrid.txt: drift / Hall checks (FT5)
+                                     # ei_exchange: T_e and T_i of a marker relax to each other at 2 (m_e / M) / tau_e, with the cap v / r_a on
+                                     # every electron as in the binary collisions (H11a, vs the rate equation; H11e); heat_conduction: Braginskii electron heat conduction among the markers, implicit, energy
+                                     # exact, q limited to heat_flux_limit n_e T_e sqrt(T_e / m_e) (0: no limit; H11b-d); none into the
+                                     # vacuum or the kinetic plasma (its electrons heat the markers by collisions)
                                      # fast-electron transport (test_fi_transport): Ohmic heat of the return current FT1, collisional
                                      # slowing of a 2 MeV beam FT2, resistive B_z = eta t dj/dy FT3 (docs/specs/fi_transport.md)
                                      # return_density: markers below it become PIC electrons and ions (pairs v +- s n:
                                      # charge, momentum, energy, T_e, T_i of the marker; P7, P7c); 0: never
                                      # return_density_from = all (default): threshold on the full n_e at the marker
                                      # (markers + PIC electrons; no surface erosion, P7d); markers: markers alone
+                                     # electron_return: medium electrons piled up at the front of the markers become PIC electrons
+                                     # with the markers' T_e, slow PIC electrons inside are taken up; charge, energy, momentum exact (P11)
 diagnostic <name> { species, every (default output.every), gamma_min (default 1), bins (200),
             e_max_mev (1000), particles = false }   # beam_<name>.txt: Q, energy, spread, emittances,
                                      # sizes; spectrum_<name>.txt: dQ/dE; particles/ (docs/specs/beam_diagnostics.md)

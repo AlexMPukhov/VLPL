@@ -138,6 +138,8 @@ struct LineWork {
     Buf<double> twy, twz;
     Buf<double> yw, ex, ga, red;
     std::vector<double> exh, gah;
+    Buf<double> cs, cex, cga, cred;                          // the complex systems (solve_lines_c), at first use
+    std::vector<double> cexh, cgah;
     YSplit ys;
     // the local planes (ranks along x only; RZ: n = {nz, nr, modes})
     void resize(const Domain& d) { alloc(d.owned(), d.n[1], d.n[2]); }
@@ -301,6 +303,121 @@ void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef, long nm) {
         }
     });
 }
+// The systems with complex coefficients, b x_i + s (x_{i-1} + x_{i+1}) = r_i with b complex, s real (the complex root pairs of
+// the order6 closure), the same b in the end rows (cyclic, or zeros outside). As solve_lines: one rank Thomas and
+// Sherman-Morrison, x split over ranks the partition method with the edge values of u, v, r, w (8 complex per mode and rank).
+struct C2 { double r, i; };
+HD inline C2 operator+(C2 a, C2 b) { return {a.r + b.r, a.i + b.i}; }
+HD inline C2 operator-(C2 a, C2 b) { return {a.r - b.r, a.i - b.i}; }
+HD inline C2 operator*(C2 a, C2 b) { return {a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r}; }
+HD inline C2 operator*(double a, C2 b) { return {a * b.r, a * b.i}; }
+HD inline C2 operator/(C2 a, C2 b) {
+    const double n = b.r * b.r + b.i * b.i;
+    return {(a.r * b.r + a.i * b.i) / n, (a.i * b.r - a.r * b.i) / n};
+}
+struct LineCoefC { C2 b; double s; bool cyc; };
+HD inline void thomas_c(C2* x, int n, C2 b, C2 b0, C2 bn, double s, C2* g) {
+    C2 bet = b0;
+    x[0] = x[0] / bet;
+    for (int i = 1; i < n; ++i) {
+        g[i] = C2{s, 0} / bet;
+        bet = (i == n - 1 ? bn : b) - s * g[i];
+        x[i] = (x[i] - s * x[i - 1]) / bet;
+    }
+    for (int i = n - 2; i >= 0; --i) x[i] = x[i] - g[i + 1] * x[i + 1];
+}
+template <class Coef>
+void solve_lines_c(LineWork& W, const Domain& d, Comm& comm, Coef coef, long nm) {
+    const int nx = d.n[0], P = comm.dims[0], pr = comm.coords[0];
+    if (W.cs.size() < size_t(8 * nm * nx)) W.cs.resize(size_t(8 * nm * nx));      // per mode: g, w, u, v (complex, nx each)
+    C2* w = reinterpret_cast<C2*>(W.w.data());
+    C2* cs = reinterpret_cast<C2*>(W.cs.data());
+    if (W.cex.size() != size_t(16 * nm)) {
+        W.cex.resize(size_t(16 * nm)); W.cga.resize(size_t(16 * nm * P)); W.cred.resize(size_t(16 * nm * P));
+        W.cexh.resize(size_t(16 * nm)); W.cgah.resize(size_t(16 * nm * P));
+    }
+    C2* ex = reinterpret_cast<C2*>(W.cex.data());
+    par_for(nm, [=] HD(long M) {
+        const LineCoefC c = coef(M);
+        const double s = c.s;
+        C2* e = ex + 8 * M;
+        for (int q = 0; q < 8; ++q) e[q] = {0, 0};
+        if (s == 0) return;                                  // the identity on every rank
+        const bool first = c.cyc && pr == 0, last = c.cyc && pr == P - 1;
+        const C2 gam = -1.0 * c.b;
+        const C2 b0 = first ? c.b - gam : c.b, bn0 = last ? c.b - C2{s * s, 0} / gam : c.b;
+        C2 *x = w + M * nx, *g = cs + 4 * M * nx, *wl = g + nx, *ul = wl + nx, *vl = ul + nx;
+        thomas_c(x, nx, c.b, b0, bn0, s, g);
+        for (int i = 0; i < nx; ++i) wl[i] = ul[i] = vl[i] = {0, 0};
+        if (first) wl[0] = gam;
+        if (last) wl[nx - 1] = wl[nx - 1] + C2{s, 0};
+        if (c.cyc) thomas_c(wl, nx, c.b, b0, bn0, s, g);
+        if (P > 1) {
+            ul[0] = {-s, 0}; vl[nx - 1] = {-s, 0};
+            thomas_c(ul, nx, c.b, b0, bn0, s, g);
+            thomas_c(vl, nx, c.b, b0, bn0, s, g);
+            e[0] = ul[0]; e[1] = ul[nx - 1]; e[2] = vl[0]; e[3] = vl[nx - 1];
+            e[4] = x[0]; e[5] = x[nx - 1]; e[6] = wl[0]; e[7] = wl[nx - 1];
+        } else if (c.cyc) {
+            const C2 sg = C2{s, 0} / gam, den = C2{1, 0} + wl[0] + sg * wl[nx - 1], f = (x[0] + sg * x[nx - 1]) / den;
+            for (int i = 0; i < nx; ++i) x[i] = x[i] - f * wl[i];
+        }
+    });
+    if (P == 1) return;
+    W.cex.to_host(W.cexh.data(), 0, W.cexh.size());
+    if (comm.dims[1] * comm.dims[2] > 1) comm.allgather_x(W.cexh.data(), int(16 * nm), W.cgah.data());
+    else comm.allgather(W.cexh.data(), int(16 * nm), W.cgah.data());
+    W.cga.from_host(W.cgah.data(), 0, W.cgah.size());
+    const C2* ga = reinterpret_cast<const C2*>(W.cga.data());
+    C2* red = reinterpret_cast<C2*>(W.cred.data());
+    par_for(nm, [=] HD(long M) {
+        const LineCoefC c = coef(M);
+        const double s = c.s;
+        if (s == 0) return;
+        const C2 gam = -1.0 * c.b, one{1, 0};
+        auto G = [&](int q, int k) { return ga[(long(q) * nm + M) * 8 + k]; };
+        C2* sc = red + M * 8 * (P - 1);                      // block q - 1: D' (4), rhs' (2 x 2), the unknowns I_q = (R_{q-1}, L_q)
+        for (int q = 1; q < P; ++q) {
+            C2* B = sc + 8 * (q - 1);
+            B[0] = one; B[1] = -1.0 * G(q - 1, 3); B[2] = -1.0 * G(q, 0); B[3] = one;
+            for (int k = 0; k < 2; ++k) { B[4 + 2 * k] = G(q - 1, 5 + 2 * k); B[5 + 2 * k] = G(q, 4 + 2 * k); }
+            if (q > 1) {
+                const C2* A = B - 8;
+                const C2 det = A[0] * A[3] - A[1] * A[2], l = -1.0 * G(q - 1, 1);
+                const C2 m0 = l * A[3] / det, m1 = -1.0 * (l * A[1] / det);
+                B[1] = B[1] + m1 * G(q - 1, 2);
+                for (int k = 0; k < 2; ++k) B[4 + 2 * k] = B[4 + 2 * k] - (m0 * A[4 + 2 * k] + m1 * A[5 + 2 * k]);
+            }
+        }
+        for (int q = P - 1; q >= 1; --q) {
+            C2* B = sc + 8 * (q - 1);
+            const C2 det = B[0] * B[3] - B[1] * B[2];
+            for (int k = 0; k < 2; ++k) {
+                C2 r0 = B[4 + 2 * k], r1 = B[5 + 2 * k];
+                if (q < P - 1) r1 = r1 + G(q, 2) * sc[8 * q + 5 + 2 * k];
+                B[4 + 2 * k] = (B[3] * r0 - B[1] * r1) / det;
+                B[5 + 2 * k] = (B[0] * r1 - B[2] * r0) / det;
+            }
+        }
+        auto I = [&](int q, int k, int cc) { return sc[8 * (q - 1) + 4 + 2 * cc + k]; };
+        C2 Rl[2], Lr[2], x0[2], xl[2];
+        for (int k = 0; k < 2; ++k) {
+            Rl[k] = pr > 0 ? I(pr, 0, k) : C2{0, 0};
+            Lr[k] = pr < P - 1 ? I(pr + 1, 1, k) : C2{0, 0};
+            x0[k] = G(0, 4 + 2 * k) + G(0, 2) * I(1, 1, k);
+            xl[k] = G(P - 1, 5 + 2 * k) + G(P - 1, 1) * I(P - 1, 0, k);
+        }
+        const C2 sg = C2{s, 0} / gam;
+        const C2 f = c.cyc ? (x0[0] + sg * xl[0]) / (one + x0[1] + sg * xl[1]) : C2{0, 0};
+        C2* x = w + M * nx;
+        const C2 *wl = cs + (4 * M + 1) * nx, *ul = wl + nx, *vl = ul + nx;
+        for (int i = 0; i < nx; ++i) {
+            const C2 xw = wl[i] + Rl[1] * ul[i] + Lr[1] * vl[i];
+            x[i] = x[i] + Rl[0] * ul[i] + Lr[0] * vl[i] - f * xw;
+        }
+    });
+}
+
 // All modes of the local y, z planes (ranks along x only).
 template <class Coef>
 void solve_lines(LineWork& W, const Domain& d, Comm& comm, Coef coef) { solve_lines(W, d, comm, coef, long(d.n[1]) * d.n[2]); }

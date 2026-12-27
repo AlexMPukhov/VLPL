@@ -80,6 +80,10 @@ public:
     bool mot = false;
     int mform = 1;                // 1: charge form (R = rho V at the charges, V the mass mean of the current nodes around it), 0: dipole form
     Field mv[9], me[3], mj[3], mg[3], mm[3];   // mm[b]: the markers' mass at the position of current b
+    // hybrid.electron_return (decision 157): the medium charge is -div P + qs. qs (charge positions, owned cells) = minus the charge
+    // deposit of the electrons that left the medium as PIC particles, plus that of the PIC electrons it took up: the sum of the
+    // particle and the medium charge, and so the field, is the same before and after every exchange. Empty: not used.
+    Field qs;
     void set_motional(const Domain& d);
     // numerics.medium_theta (docs/specs/stiff_medium.md, decision 145): the theta-scheme of the medium on both sides of the coupling,
     // the field sees u = theta J^{n+1} + (1 - theta) J^n and J is driven by E^{n+theta}; 1/2 = Crank-Nicolson (bit for bit as

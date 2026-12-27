@@ -268,7 +268,8 @@ void medium_motional(Medium& M, const Domain& d, Comm& comm, const FV Bx, const 
     const FV E0 = M.me[0].view(), E1 = M.me[1].view(), E2 = M.me[2].view();
     const FV R0 = M.mg[0].view(), R1 = M.mg[1].view(), R2 = M.mg[2].view();
     const double ix = 1.0 / d.h[0], iy = 1.0 / d.h[1], iz = 1.0 / d.h[2];
-    const bool flat = d.flat;
+    const bool flat = d.flat, sq = M.qs.size() > 0;
+    const FV QS = sq ? M.qs.view() : P0;
     for_owned(d, [=] HD(int i, int j, int k) {
         {   // Jx: (V x B)_x = Vy Bz - Vz By
             const double bz = 0.5 * (Bz(i, j - 1, k) + Bz(i, j, k)), by = 0.5 * (By(i, j, k - 1) + By(i, j, k));
@@ -290,6 +291,7 @@ void medium_motional(Medium& M, const Domain& d, Comm& comm, const FV Bx, const 
             // weights share the force rho E there; decision 150)
             double rho = -(P0(i + 1, j, k) - P0(i, j, k)) * ix - (P1(i, j, k) - P1(i, j - 1, k)) * iy;
             if (!flat) rho -= (P2(i, j, k) - P2(i, j, k - 1)) * iz;
+            if (sq) rho += QS(i, j, k);
             const double xa = M0(i, j, k), xb = M0(i + 1, j, k), ya = M1(i, j - 1, k), yb = M1(i, j, k);
             const double za = flat ? 0.0 : M2(i, j, k - 1), zb = flat ? 0.0 : M2(i, j, k);
             const double ms = xa + xb + ya + yb + za + zb, r = ms > 0 ? rho / ms : 0.0;
@@ -597,6 +599,10 @@ void medium_add_rho_cart(const Medium& M, const Domain& d, Field& rho) {
     for_owned(d, [=] HD(int i, int j, int k) {
         R(i, j, k) -= (P0(i + 1, j, k) - P0(i, j, k)) * ix + (P1(i, j, k) - P1(i, j - 1, k)) * iy + (P2(i, j, k) - P2(i, j, k - 1)) * iz;
     });
+    if (M.qs.size() > 0) {                            // decision 157: the electrons exchanged with the particles
+        const FV Q = M.qs.view();
+        for_owned(d, [=] HD(int i, int j, int k) { R(i, j, k) += Q(i, j, k); });
+    }
     if (M.bound) {                                    // the atoms' polarization on its component (bP exchanged by the caller)
         const FV B = M.bP.view();
         const int c = M.bax;

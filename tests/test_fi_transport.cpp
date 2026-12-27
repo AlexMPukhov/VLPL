@@ -4,7 +4,8 @@
 // slow the beam electrons. Against independent references:
 //   FT1  Ohmic heating of a uniform beam in a periodic slab, Spitzer nu(T_e): the mean T_e and the beam gamma against the coupled
 //        ODEs (3/2) n_e dT/dt = (nu(T) / wp^2) j^2, n_b d gamma / dt = -(3/2) n_e dT/dt, j = n_b beta(gamma), at n_e = 1e3 and 1e4 n_c
-//        (omega_p dt = 9.9 and 31: the stiff regime of the dense core).
+//        (omega_p dt = 9.9 and 31: the stiff regime of the dense core). With hybrid.ei_exchange = false (all heat in the electrons)
+//        and, two cases, with the exchange: the same ODEs with the ion temperature.
 //   FT2  collisional slowing of a thin beam (Ohmic loss negligible) on the markers: d gamma / dt = -n_e k0 r_e lnL / beta.
 //   FT3  resistive magnetic field of a Gaussian beam at fixed nu: dB_z / dt = d(eta j_x) / dy, B_z = eta t dj / dy (eta = nu / wp^2).
 #include <cmath>
@@ -73,7 +74,7 @@ int species_index(Simulation& s, const char* name) {
 //      The box is tall (dy = 5 um, L_y = 20 um): in a box of 0.2 um the cold uniform beam filaments (B_z with one wavelength over
 //      L_y, growth ~0.06 omega0 at 1e5 n_c, onset t ~ 120 seeded by noise; resistive / collisional Weibel), and the field takes the
 //      energy (13 % at 1e5 n_c, 3 % at 1e4); at L_y = 20 um k_y is 100 times smaller and no mode grows in t = 300.
-static void fi_ohmic(Comm& comm, double ne, double nb, double tend, int every, bool lee = false, double theta = 0.5) {
+static void fi_ohmic(Comm& comm, double ne, double nb, double tend, int every, bool lee = false, double theta = 0.5, bool ex = false) {
     const double lam = 1e-6, te0 = 100.0 / MEC2_EV, lnl = 5;
     const double u0 = 4.8115, g0 = std::sqrt(1 + u0 * u0);   // 2 MeV kinetic
     const std::string t =
@@ -81,7 +82,7 @@ static void fi_ohmic(Comm& comm, double ne, double nb, double tend, int every, b
         " t_end = " + num(tend / (2 * M_PI * 299792458.0 / lam) * 1e15) + " fs\n}\n"
         "numerics {\n solver = irip\n shape = 2\n" + (theta == 0.5 ? std::string() : theta < 0 ? std::string(" medium_theta = auto\n") : " medium_theta = " + num(theta) + "\n") + "}\n"
         "hybrid {\n density = " + num(ne) + "\n mass = " + num(M_DT) + "\n charge_state = 1\n T_e = 100 eV\n T_i = 100 eV\n"
-        " collision_frequency = " + std::string(lee ? "lee_more" : "spitzer") + "\n coulomb_log = 5\n collisions = false\n every = " + std::to_string(every) + "\n ppc_x = 2\n ppc_y = 2\n}\n"
+        " collision_frequency = " + std::string(lee ? "lee_more" : "spitzer") + "\n coulomb_log = 5\n collisions = false\n ei_exchange = " + (ex ? "true" : "false") + "\n every = " + std::to_string(every) + "\n ppc_x = 2\n ppc_y = 2\n}\n"
         "species beam {\n charge = -1\n mass = 1\n density = " + num(nb) + "\n ppc_x = 2\n ppc_y = 2\n ux = " + num(u0) + "\n}\n"
         "species ions {\n charge = 1\n mass = 1e9\n density = " + num(nb) + "\n ppc_x = 2\n ppc_y = 2\n}\n"
         "output {\n dir = fi_tmp_out\n}\n";
@@ -99,33 +100,35 @@ static void fi_ohmic(Comm& comm, double ne, double nb, double tend, int every, b
     double wf[1] = {sim.fields->energy()};
     comm.allreduce_sum(wf, 1);
     const double gx = (wf[0] + sim.medium_energy()) / wb;
-    // reference ODEs, y = (theta, gamma)
+    // reference ODEs, y = (T_e, gamma, T_i); ex: (3/2) n_i dT_i/dt = 3 (m_e / M) n_e (T_e - T_i) / tau_e out of the electrons (Z = 1),
+    // 1 / tau_e with the cap on every electron (hybrid_exchange_nu, checked by itself in H11e)
     auto rhs = [&](const double* y, double* f) {
         const double beta = std::sqrt(1 - 1 / (y[1] * y[1])), j = nb * beta;
-        const double nu = lee ? hybrid_lee_more_nu(ne, ne, 1, y[0], te0, lam, lnl) : hybrid_spitzer_nu(ne, ne, 1, y[0], lam, lnl);
+        const double nu = lee ? hybrid_lee_more_nu(ne, ne, 1, y[0], y[2], lam, lnl) : hybrid_spitzer_nu(ne, ne, 1, y[0], y[2], lam, lnl);
         const double q = nu / ne * j * j;   // eta j^2, wp^2 = n_e
-        f[0] = q / (1.5 * ne);
+        f[2] = ex ? 2 / M_DT * (y[0] - y[2]) * hybrid_exchange_nu(lee, ne, ne, ne, 1, y[0], y[2], lam, lnl) : 0.0;
+        f[0] = q / (1.5 * ne) - f[2];
         f[1] = -q / nb;
     };
-    double y[2] = {te0, g0};
+    double y[3] = {te0, g0, te0};
     const int N = 4000;
     const double h = tt / N;
     for (int n = 0; n < N; ++n) {
-        double k1[2], k2[2], k3[2], k4[2], z[2];
+        double k1[3], k2[3], k3[3], k4[3], z[3];
         rhs(y, k1);
-        for (int a = 0; a < 2; ++a) z[a] = y[a] + 0.5 * h * k1[a];
+        for (int a = 0; a < 3; ++a) z[a] = y[a] + 0.5 * h * k1[a];
         rhs(z, k2);
-        for (int a = 0; a < 2; ++a) z[a] = y[a] + 0.5 * h * k2[a];
+        for (int a = 0; a < 3; ++a) z[a] = y[a] + 0.5 * h * k2[a];
         rhs(z, k3);
-        for (int a = 0; a < 2; ++a) z[a] = y[a] + h * k3[a];
+        for (int a = 0; a < 3; ++a) z[a] = y[a] + h * k3[a];
         rhs(z, k4);
-        for (int a = 0; a < 2; ++a) y[a] += h / 6 * (k1[a] + 2 * k2[a] + 2 * k3[a] + k4[a]);
+        for (int a = 0; a < 3; ++a) y[a] += h / 6 * (k1[a] + 2 * k2[a] + 2 * k3[a] + k4[a]);
     }
     const double eT = (T - te0) / (y[0] - te0) - 1, eG = (g0 - G - gx) / (g0 - y[1]) - 1;
     const double wpdt = std::sqrt(ne) * sim.dom.dt();
-    check("FT1 Ohmic heating of DT markers by the return current of a 2 MeV beam = " + std::string(lee ? "Lee-More" : "Spitzer") + " ODE (n_e " + num(ne) + " n_c, wp dt " + num(std::round(wpdt * 10) / 10) + (theta == 0.5 ? std::string() : theta < 0 ? std::string(", theta auto") : ", theta " + num(theta)) + ")",
+    check("FT1 Ohmic heating of DT markers by the return current of a 2 MeV beam = " + std::string(lee ? "Lee-More" : "Spitzer") + (ex ? " ODE with electron-ion exchange (n_e " : " ODE (n_e ") + num(ne) + " n_c, wp dt " + num(std::round(wpdt * 10) / 10) + (theta == 0.5 ? std::string() : theta < 0 ? std::string(", theta auto") : ", theta " + num(theta)) + ")",
           std::abs(eT) < 5e-3, fmt("T_e rise %.4g eV", (T - te0) * MEC2_EV, (y[0] - te0) * MEC2_EV) + fmt(" vs ODE %.4g eV", (y[0] - te0) * MEC2_EV) + fmt(", rel %.1e", eT));
-    check("FT1 the beam loses the Ohmic heat (gamma drop - (W_field + K_medium) / W_beam vs ODE, n_e " + num(ne) + " n_c" + (theta == 0.5 ? std::string() : theta < 0 ? std::string(", theta auto") : ", theta " + num(theta)) + ")", std::abs(eG) < 5e-3,
+    check("FT1 the beam loses the Ohmic heat (gamma drop - (W_field + K_medium) / W_beam vs ODE" + std::string(ex ? " with electron-ion exchange" : "") + ", n_e " + num(ne) + " n_c" + (theta == 0.5 ? std::string() : theta < 0 ? std::string(", theta auto") : ", theta " + num(theta)) + ")", std::abs(eG) < 5e-3,
           fmt("d gamma %.4g", g0 - G) + fmt(" - %.4g (field + medium)", gx) + fmt(" vs ODE %.4g", g0 - y[1]) + fmt(", rel %.1e", eG));
     std::remove(tmp_deck("fi_tmp.deck").c_str());
 }
@@ -235,7 +238,7 @@ static void fi_lee_more(Comm& comm) {
     const double tf = 0.5 * me * vf * vf / qe / MEC2_EV;                                 // T_F [m_e c^2]
     {
         const double th = 300 * tf;
-        const double a = hybrid_lee_more_nu(ne, ne, z, th, 0, lam, lnl), b = hybrid_spitzer_nu(ne, ne, z, th, lam, lnl);
+        const double a = hybrid_lee_more_nu(ne, ne, z, th, 0, lam, lnl), b = hybrid_spitzer_nu(ne, ne, z, th, th, lam, lnl);
         // non-degenerate: sigma = Braginskii's n e^2 tau_e / (m alpha_0), alpha_0(Z = 1) = 0.5129: nu = alpha_0 nu_Spitzer
         check("FT4a Lee-More nu at T = 300 T_F = alpha_0(1) x Spitzer nu (Braginskii sigma)", std::abs(a / (0.5129 * b) - 1) < 3e-3,
               fmt("ratio / alpha_0 - 1 = %.1e", a / (0.5129 * b) - 1));
@@ -284,7 +287,7 @@ static void fi_lee_more(Comm& comm) {
               fmt("%.6f vs %.6f", ga, wa) + fmt("; %.5f, ", lee_more_a_alpha(3000)) + fmt("%.6f", lee_more_a_alpha(0.003)));
     }
     {
-        const double th = 300.0 / MEC2_EV, a = hybrid_lee_more_nu(ne, ne, z, th, th, lam, 0), s = hybrid_spitzer_nu(ne, ne, z, th, lam, 0);
+        const double th = 300.0 / MEC2_EV, a = hybrid_lee_more_nu(ne, ne, z, th, th, lam, 0), s = hybrid_spitzer_nu(ne, ne, z, th, th, lam, 0);
         check("FT4d DT 300 g/cc, 300 eV (T / T_F = " + num(std::round(th / tf * 100) / 100) + "): Lee-More nu finite, own logarithm",
               a > 0 && std::isfinite(a), fmt("nu %.3f, Spitzer %.3f omega0", a, s));
     }
@@ -365,6 +368,8 @@ void test_fi_transport(Comm& comm) {
     fi_ohmic(comm, 1e4, 1.6, 300, 1);
     fi_ohmic(comm, 1e5, 20, 300, 1, true);   // degenerate DT (T_F ~ 0.84 keV at 1e5 n_c): the Fermi-surface rate, omega_p dt 99
     fi_ohmic(comm, 1e5, 20, 300, 1, true, -1);   // numerics.medium_theta = auto (decision 145): the extra damping is heat too
+    fi_ohmic(comm, 1e4, 1.6, 300, 1, false, 0.5, true);    // the ions take their share of the heat (hybrid.ei_exchange, decision 154)
+    fi_ohmic(comm, 1e5, 20, 300, 1, true, 0.5, true);
     fi_stopping(comm);
     fi_bfield(comm);
     fi_regime(comm);

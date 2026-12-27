@@ -122,10 +122,12 @@ for c in rz 2d; do
         -e 's/openpmd_every      = 100/openpmd_every      = 0/' -e 's/^  geometry   = rz$/  geometry   = rz\
   modes      = 2/' $c.deck > ${c}_lt.deck
     cp ${c}_lt.deck ${c}_lg.deck
-    printf 'laser {\n  envelope = plasma_state\n}\n' >> ${c}_lt.deck
+    pol=''; [ $c = 2d ] && pol='  polarization = y\n'        # must be given in cartesian2d (decision 148)
+    printf "laser {\n${pol}  envelope = plasma_state\n}\n" >> ${c}_lt.deck
     # focus: file z = 1 um + origin 4.5 um; delay 60 fs - 5.5 um / c; phase: the table's carrier counts from the cut,
     # the Gaussian's from its peak (omega0 60 fs)
-    printf 'laser {\n  a0 = %s\n  duration = 20 fs\n  delay = %s fs\n  waist = 2 um\n  focus = 5.5 um\n  phase = %s\n' $A0 \
+    printf "laser {\n$pol" >> ${c}_lg.deck
+    printf '  a0 = %s\n  duration = 20 fs\n  delay = %s fs\n  waist = 2 um\n  focus = 5.5 um\n  phase = %s\n' $A0 \
         $($PY -c "print('%.12g' % (60 - 5.5 / 0.299792458))") \
         $($PY -c "import math; print('%.15g' % math.fmod(60e-15 * 2 * math.pi * 299792458.0 / 0.8e-6, 2 * math.pi))") >> ${c}_lg.deck
     printf '}\n' >> ${c}_lg.deck

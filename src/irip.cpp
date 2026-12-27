@@ -57,6 +57,7 @@ struct IripWork : xlines::LineWork {   // spectrum, scratch, twiddles and partit
     bool dense[3] = {false, false, false};
     Buf<double> V[2][3], Vi[2][3], lam[2][3];
     Field sE, sB;                    // O5 with the side tube: the correction of the closed Ex*, Bx* per step (decision 76)
+    Field s1, s2, sum;               // order6: s F, s^2 F and the sum of the closure (at first use)
 };
 
 namespace {
@@ -151,6 +152,61 @@ struct O5Coef {
     }
 };
 
+// order6 (numerics.closure = order6, decision 153): the closure that brings the dispersion relation of a mode (kx, ly, lz)
+//   tan^2(w D / 2) = tan^2(kx D / 2) + q g,  q = D^2 (ly + lz) / 4,
+// to w^2 = kx^2 + k_perp^2 up to sixth order:
+//   g = A (1 + 4/3 s + 71/45 s^2 + Q (2/3 + 17/15 s) + 17/45 Q^2),  s = sin^2(kx D / 2),  Q = min(q A, 1) (the cap of o5),
+//   A = sum_a (2 / h_a asin(h_a sqrt(l_a) / 2))^2 / (ly + lz): the true k_perp^2 of the mode over that of the grid (exact).
+// s = -delta^2/4 acts on seven cells with the averages mu_x of the step.
+struct Order6Mode { double A, Q, kap; };             // kap = q A
+HD inline Order6Mode order6_mode(double D, double hy, double hz, double ly, double lz) {
+    const double lam = ly + lz;
+    if (!(lam > 0)) return {1, 0, 0};
+    const double l[2] = {ly, lz}, h[2] = {hy, hz};
+    double ex = 0;
+    for (int a = 0; a < 2; ++a) {
+        if (!(l[a] > 0)) continue;
+        const double k = 2 / h[a] * asin(fmin(0.5 * h[a] * sqrt(l[a]), 1.0));
+        ex += k * k;
+    }
+    const double kap = D * D / 4 * ex;
+    return {ex / lam, fmin(kap, 1.0), kap};
+}
+
+// The heptadiagonal system per mode, p(t) = 1 + kap/4 t (a0 + a1 s + a2 s^2), t = 2 + S, s = 1 - t/4 (S x_i = x_{i-1} + x_{i+1}):
+// p = L (t - r)(t - z)(t - z*) with one real root r < 0 (p >= 1 on t >= 0; t (a0 + a1 s + a2 s^2) is monotone on t < 0): one
+// real and two complex tridiagonal systems, all polynomials in the same (cyclic or truncated) S as the step's operator.
+struct Order6Coef {
+    int ny, nz;
+    double D, hy, hz;
+    const double *lys, *lzs;
+    bool cyc;
+    int which;                       // 0: L (S + 2 - r) (real), 1, 2: S + 2 - z, S + 2 - z*
+    HD xlines::LineCoefC operator()(long M) const {
+        const int qy = int(M % ny), qz = int(M / ny);
+        double ly, lz;
+        if (lys) { ly = lys[qy]; lz = lzs[qz]; }
+        else {
+            const double sy = sin(M_PI * qy / ny), sz = sin(M_PI * qz / nz);
+            ly = 4 * sy * sy / (hy * hy); lz = 4 * sz * sz / (hz * hz);
+        }
+        const Order6Mode m = order6_mode(D, hy, hz, ly, lz);
+        if (m.kap == 0) return {{1, 0}, 0, false};
+        const double a0 = 1 + m.Q * (2.0 / 3 + 17.0 / 45 * m.Q), a1 = 4.0 / 3 + 17.0 / 15 * m.Q, a2 = 71.0 / 45;
+        // p / L = t^3 + c2 t^2 + c1 t + c0
+        const double L = m.kap * a2 / 64, c2 = -(4 * a1 + 8 * a2) / a2, c1 = 16 * (a0 + a1 + a2) / a2, c0 = 1 / L;
+        double r = -fmin(c0 / c1, cbrt(c0));             // Newton; p is concave on t < 0: monotone after the first step
+        for (int it = 0; it < 60; ++it) {
+            const double dr = (((r + c2) * r + c1) * r + c0) / ((3 * r + 2 * c2) * r + c1);
+            r -= dr;
+            if (fabs(dr) <= 1e-15 * fabs(r)) break;
+        }
+        if (which == 0) return {{L * (2 - r), 0}, L, cyc};
+        const double u = c2 + r, v = -c0 / r, zr = -u / 2, zi = sqrt(fmax(v - u * u / 4, 0.0));
+        return {{2 - zr, which == 1 ? -zi : zi}, 1, cyc};
+    }
+};
+
 // The transforms between the owned cells and the modes of the x solve (xlines::to_modes, src/ysplit.cpp; decision 144 with
 // ranks along y) in the basis of this kind: the DFT, or on a pml axis the eigenbasis of the stretched operator
 void to_modes(IripWork& W, const Domain& d, Comm& comm, int kind) {
@@ -204,9 +260,73 @@ void o5_closure(IripWork& W, const Domain& d, Comm& comm, Field& f, int kind, bo
     comm.exchange(d, {&f});
 }
 
+// order6: Ex* <- G Ex* on the owned cells, exchanged; G per mode the factor g of Order6Coef,
+//   G F = A (F + 4/3 s F + 71/45 s^2 F) + A Q (2/3 F + 17/15 s F) + 17/45 A Q^2 F,
+// first U = F + 4/3 s F + 71/45 s^2 F and V = 2/3 F + 17/15 s F as one complex field U + i V: times A (1 - i Q) per mode (A, Q real
+// and even in the mode numbers) its real part is A U + A Q V; then the term with Q^2.
+void order6_closure(IripWork& W, const Domain& d, Comm& comm, Field& f, int kind) {
+    const double D = d.h[0];
+    const bool dy = W.dense[1], dz = W.dense[2];
+    const int nx = d.n[0], ny = d.n[1], Ny = d.N[1], Nz = d.N[2];
+    const double hy = d.h[1], hz = d.h[2];
+    const double norm = 1.0 / ((dy ? 1.0 : double(Ny)) * (dz ? 1.0 : double(Nz)));
+    const double* ly = dy || dz ? W.lam[kind][1].data() : nullptr;
+    const double* lz = dy || dz ? W.lam[kind][2].data() : nullptr;
+    for (Field* p : {&W.s1, &W.s2, &W.sum}) if (p->size() == 0) p->resize(d);
+    const FV F = f.view(), S1 = W.s1.view(), S2 = W.s2.view(), T = W.sum.view();
+    // s F and s^2 F; the guards beyond an open x edge stay 0
+    for_owned(d, [=] HD(int i, int j, int k) { S1(i, j, k) = -0.25 * (F(i + 1, j, k) - 2 * F(i, j, k) + F(i - 1, j, k)); });
+    comm.exchange(d, {&W.s1});
+    for_owned(d, [=] HD(int i, int j, int k) {
+        S2(i, j, k) = -0.25 * (S1(i + 1, j, k) - 2 * S1(i, j, k) + S1(i - 1, j, k));
+        T(i, j, k) = 0;
+    });
+    for (int pass = 0; pass < 2; ++pass) {               // the terms without Q and with Q (pass 0), with Q^2 (pass 1)
+        {
+            double* w = W.w.data();
+            for_owned(d, [=] HD(int i, int j, int k) {
+                const long q = 2 * ((long(k) * ny + j) * nx + i);
+                if (pass == 0) {
+                    w[q] = F(i, j, k) + 4.0 / 3 * S1(i, j, k) + 71.0 / 45 * S2(i, j, k);
+                    w[q + 1] = 2.0 / 3 * F(i, j, k) + 17.0 / 15 * S1(i, j, k);
+                } else { w[q] = 17.0 / 45 * F(i, j, k); w[q + 1] = 0; }
+            });
+        }
+        to_modes(W, d, comm, kind);
+        {
+            double* w = W.w.data();
+            const int nqy = W.ys.nqy, qy0 = W.ys.qy0, qz0 = W.ys.qz0;
+            par_for(W.ys.nm() * nx, [=] HD(long q) {
+                const long m = q / nx;
+                const int j = qy0 + int(m % nqy), k = qz0 + int(m / nqy);
+                double a, b;
+                if (ly) { a = ly[j]; b = lz[k]; }
+                else {
+                    const double sy = sin(M_PI * j / Ny), sz = sin(M_PI * k / Nz);
+                    a = 4 * sy * sy / (hy * hy); b = 4 * sz * sz / (hz * hz);
+                }
+                const Order6Mode g = order6_mode(D, hy, hz, a, b);
+                const double re = w[2 * q], im = w[2 * q + 1], c = norm * g.A;
+                if (pass == 0) { w[2 * q] = c * (re + g.Q * im); w[2 * q + 1] = c * (im - g.Q * re); }   // times A (1 - i Q)
+                else { w[2 * q] *= c * g.Q * g.Q; w[2 * q + 1] *= c * g.Q * g.Q; }
+            });
+        }
+        from_modes(W, d, comm, kind);
+        const double* w = W.w.data();
+        for_owned(d, [=] HD(int i, int j, int k) { T(i, j, k) += w[2 * ((long(k) * ny + j) * nx + i)]; });
+    }
+    for_owned(d, [=] HD(int i, int j, int k) { F(i, j, k) = T(i, j, k); });
+    comm.exchange(d, {&f});
+}
+// The closure of the step's Ex*, Bx* (F.o5): o5, or order6.
+void closure(IripWork& W, const Fields& F, const Domain& d, Comm& comm, Field& f, int kind) {
+    if (F.order6) order6_closure(W, d, comm, f, kind);
+    else o5_closure(W, d, comm, f, kind);
+}
+
 // (I - D^2/4 mu_x^2 Lap_perp) X = R in place on the owned cells of r (periodic box; x, y and z may be
 // split over ranks). O5: (I - D^2/4 mu_x^2 Cx Lap_perp C_perp) X = R.
-void solve(IripWork& W, const Domain& d, Comm& comm, Field& r, int kind, bool o5) {
+void solve(IripWork& W, const Domain& d, Comm& comm, Field& r, int kind, bool o5, bool order6 = false) {
     const int nx = d.n[0], ny = d.n[1], Ny = d.N[1], Nz = d.N[2];
     const double D = d.h[0], hy = d.h[1], hz = d.h[2];
     const FV R = r.view();
@@ -227,7 +347,10 @@ void solve(IripWork& W, const Domain& d, Comm& comm, Field& r, int kind, bool o5
         PROF_SCOPE("irip.xsolve");
         const xlines::YSplit& S = W.ys;
         auto map = [&](auto c) { return xlines::ModeMap<decltype(c)>{c, S.nqy, S.qy0, S.qz0, Ny}; };
-        if (o5) {
+        if (order6) {
+            for (int w = 0; w < 3; ++w)
+                xlines::solve_lines_c(W, d, comm, map(Order6Coef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0], w}), S.nm());
+        } else if (o5) {
             xlines::solve_lines(W, d, comm, map(O5Coef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0], 0}), S.nm());
             xlines::solve_lines(W, d, comm, map(O5Coef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0], 1}), S.nm());
         } else xlines::solve_lines(W, d, comm, map(IripCoef{Ny, Nz, D, hy, hz, ly, lz, d.periodic[0]}), S.nm());
@@ -299,6 +422,7 @@ void irip_step_impl(Fields& F, const Domain& d, Comm& comm, const BoundaryHooks&
         bool ok = d.n[0] >= 3;
         for (int a = 1; a < 3; ++a) ok = ok && (d.periodic[a] || (P && P->cfg.on[a]));
         if (!ok) throw std::runtime_error("iRIP: y and z periodic or pml, nx >= 3 per rank");
+        if (F.order6 && (!F.o5 || F.side || F.tfsf)) throw std::runtime_error("numerics.closure = order6: with o5 set, no TFSF source");
         if (F.o5 && (F.side || F.tfsf) && !d.o5)
             throw std::runtime_error("numerics.closure = o5 with a TFSF source: the domain must carry o5 (Simulation)");
         auto W = std::make_shared<IripWork>();
@@ -346,7 +470,7 @@ void irip_step_impl(Fields& F, const Domain& d, Comm& comm, const BoundaryHooks&
     // 1. right-hand sides: the averages with Ex^{n+1} = Bx^{n+1} = 0
     for_owned(d, [=] HD(int i, int j, int k) { Exs(i, j, k) = 0.5 * Ex(i, j, k); Bxs(i, j, k) = 0.5 * Bx(i, j, k); });
     comm.exchange(d, {&F.exs_, &F.bxs_});
-    if (F.o5) { o5_closure(W, d, comm, F.exs_, 0); o5_closure(W, d, comm, F.bxs_, 1); }
+    if (F.o5) { closure(W, F, d, comm, F.exs_, 0); closure(W, F, d, comm, F.bxs_, 1); }
     if (F.o5 && F.tfsf) F.tfsf->o5_fix(comm, F.exs_, F.bxs_);    // the Cx stencil across the TFSF plane
     if (F.o5 && F.side) {
         const FV a = F.exs_.view(), b = F.bxs_.view(), sE = W.sE.view(), sB = W.sB.view();
@@ -409,15 +533,15 @@ void irip_step_impl(Fields& F, const Domain& d, Comm& comm, const BoundaryHooks&
     if (P) irip_pml_pass(d, comm, *P, Ex, Ey, Ez, Bx, By, Bz, Jx, Jy, Jz, Exs, Bxs, F.ney_, F.nez_, F.nby_, F.nbz_, RE, RB, false, F.tfsf, 2, F.side);
     else box_pass(d, comm, Ex, Ey, Ez, Bx, By, Bz, Jx, Jy, Jz, Exs, Bxs, F.ney_, F.nez_, F.nby_, F.nbz_, RE, RB, F.tfsf, 2, F.side);
     // 2. Ex^{n+1}, Bx^{n+1}
-    solve(W, d, comm, W.rE, 0, F.o5);
-    solve(W, d, comm, W.rB, 1, F.o5);
+    solve(W, d, comm, W.rE, 0, F.o5, F.order6);
+    solve(W, d, comm, W.rB, 1, F.o5, F.order6);
     // 3. the step with the box averages; the corrector writes Ex, Bx in place (each cell reads only itself)
     for_owned(d, [=] HD(int i, int j, int k) {
         Exs(i, j, k) = 0.5 * (Ex(i, j, k) + RE(i, j, k));
         Bxs(i, j, k) = 0.5 * (Bx(i, j, k) + RB(i, j, k));
     });
     comm.exchange(d, {&F.exs_, &F.bxs_});
-    if (F.o5) { o5_closure(W, d, comm, F.exs_, 0); o5_closure(W, d, comm, F.bxs_, 1); }
+    if (F.o5) { closure(W, F, d, comm, F.exs_, 0); closure(W, F, d, comm, F.bxs_, 1); }
     if (F.o5 && F.tfsf) F.tfsf->o5_fix(comm, F.exs_, F.bxs_);    // the Cx stencil across the TFSF plane
     if (F.o5 && F.side) {
         const FV a = F.exs_.view(), b = F.bxs_.view(), sE = W.sE.view(), sB = W.sB.view();

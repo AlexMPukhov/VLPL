@@ -66,6 +66,7 @@ void test_analytic(Comm& comm);           // tests/test_analytic.cpp (analytic l
 void test_ionization(Comm& comm);         // tests/test_ionization.cpp (field ionization, decision 86)
 void test_plasma_state(Comm& comm);       // tests/test_plasma_state.cpp (plasma state from a file, decision 130)
 void test_hybrid(Comm& comm);             // tests/test_hybrid.cpp (hybrid fluid markers, decision 132)
+void test_hybrid_heat(Comm& comm);        // tests/test_hybrid.cpp (heat exchange and conduction)
 void test_hybrid_kinds(Comm& comm);       // tests/test_hybrid_kinds.cpp (several kinds of markers, decision 140)
 void test_fi_transport(Comm& comm);       // tests/test_fi_transport.cpp (fast-electron transport in hybrid markers, fast ignition)
 void test_stiff_medium(Comm& comm);       // tests/test_stiff_medium.cpp (stiff collisional Drude medium in iRIP, gap 3)

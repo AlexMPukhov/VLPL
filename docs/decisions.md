@@ -2708,3 +2708,45 @@ Accepted by Alexander on 2026-10-26 (merge of the architecture spec, PR #1).
      Tests: tests/test_safety.cpp D5; test_boost_antenna (lab run with o5 too: with the box closure it is 9 % off the paraxial beam);
      test_boost B2 (gamma 2, dr 0.4 um): the default against an independent lab run of RIP-CC at lambda/32, wake amplitude +0.5 % at
      lambda/16, +1.0 % at lambda/32 (limit 3 %); the box closure on both sides keeps its resolution check (13.7 -> 5.5 %).
+153. **numerics.closure = order6, the seven-cell closure of iRIP** (2026-12-23, branch closure-7cell; proposed by Alexander on 2026-12-23,
+     "Can we improve it to 7 cells?"). Sixth-order phase error instead of the fourth order of o5, for tightly focused harmonics in
+     Cartesian boxes. An option, not a default: the grid-scale transient growth is larger (fields 3.9 against 2.2), and like o5
+     it does not conserve the energy exactly. Formula, numbers and limits: docs/specs/overdense.md "order6".
+154. **The markers exchange heat between electrons and ions and conduct electron heat** (2026-12-24, branch marker-ei-exchange; accepted
+     by Alexander on 2026-12-23: "Yes, add it" and "Yes, add both"). `hybrid.ei_exchange`, `hybrid.heat_conduction`, `hybrid.heat_flux_limit`;
+     on by default with collision_frequency = spitzer | lee_more. Reason: against a full PIC run of a 1D foil the markers kept the
+     surface too hot and the ions too cold. Consequence for existing decks: with these collision frequencies the results change;
+     FT1 (Ohmic heating of dense DT) gets 43 % less rise of T_e at 1e5 n_c, because the ions take their part of the heat.
+     Formulas, tests, numbers: docs/specs/hybrid.md.
+155. **The cap v / r_a of the electron-ion heat exchange acts on every electron** (2026-12-24, branch marker-ei-pair-cap; accepted by
+     Alexander on 2026-12-24: "Use the PIC cap"). The markers now heat their ions as the binary collisions do: an electron collides at most
+     once per ion-sphere radius. Decision 154 capped the average rate, which overestimates the exchange in dense plasma by up to 1.7.
+     Closed form for a Maxwellian, integral over the Fermi distribution with lee_more. Resistivity and conduction keep the cap on the average.
+156. **The markers use the Coulomb logarithm of the binary collisions** (2026-12-24, same branch; accepted by Alexander on 2026-12-24:
+     "Yes, everywhere"). Ion screening included, in resistivity, heat conduction and electron-ion exchange of `spitzer`; lee_more keeps its own.
+     Before: NRL, electron screening only, for which there was no physical reason. Consequence for existing decks with spitzer and
+     no `coulomb_log`: the collision rate falls by 24 - 28 % in hot plasma (55 n_c 300 eV .. 1 n_c 1 keV), no change where lnL = 2. Uniform Al box at 300 eV: rise of
+     T_i in 30 fs 5.7 -> 3.76 eV with both decisions (particles 3.5). Formulas and numbers: docs/specs/hybrid.md.
+157. **Electrons go over between the medium of the markers and the particles** (2026-12-24, branch marker-return-electrons; accepted by
+     Alexander on 2026-12-24: "Yes, correct it"). `hybrid.electron_return`, on by default with return_density > 0, the motional medium
+     and motional_form = charge. Reason: the return current left its electrons at the front of the markers as a cold, fixed charge,
+     independent of the cell. My choices: emission below return_density, uptake above it,
+     mean over one laser period, uptake below 3/2 T_e. Consequence for existing hybrid decks: the electron density before a foil
+     agrees with full PIC. Formulas, test: docs/specs/hybrid.md.
+158. **`coulomb_log_form = multifs`: the electron-ion logarithm of the hydro codes as an option** (2026-12-25, branch multifs-log; Alexander on
+     2026-12-25: "Yes, add and run"). For electron-ion `collisions` blocks and for `hybrid`; the default stays `perez`. Reason: does the jump of the
+     logarithm at the hand-over from hydro to PIC change what follows? A PIC run has one logarithm for absorption, conduction and exchange;
+     my choice: b_max = v_th / max(omega_p, omega_0), the form of the hydro code for the laser (above n_c equal to its transport form).
+159. **Held start: the laser wave is in the plasma when the particles start** (2026-12-25, branch laser-hold; Alexander on 2026-12-25:
+     "Yes, s-polarized"). `plasma_state.hold = T`: the whole plasma rests as a Drude medium for the time T, then the particles are loaded with the quiver
+     velocity of the standing wave. s polarization in cartesian2d only, because p polarization or RZ would leave charge at the critical
+     surface. My choices: ramp of 10 periods, the heat of the prelude is given to nobody, warning if the heating changes by more than 2 % per period at the
+     release. In a long preplasma the standing wave writes an ion grating (half the local wavelength, growing as t^2, as free ions
+     in the ponderomotive potential), which reflects light before n_c.
+160. **The automatic Coulomb logarithm does not count the flow of the plasma as temperature** (2026-12-25, branch log-flow; accepted by Alexander on
+     2026-12-25: "Yes, fix it"). debye_lengths took T = m <u^2 / gamma> / 3 in the lab frame, as Smilei does. In an expanding plasma the
+     flow energy of the ions can exceed T_i many times: they did not screen, and lnL was too large. Now T and n in the frame of the mean
+     velocity weighted with the square of the rest mass. He agreed to subtracting the flow of each
+     species; my choice is the common flow of the cell, because a cold relativistic bunch alone would otherwise screen the
+     plasma completely (its Debye length would vanish).
+     One macro-ion per cell: its temperature is unknown, lab frame as before. The fluid markers always used the thermal temperatures.

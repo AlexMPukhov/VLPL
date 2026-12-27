@@ -486,6 +486,87 @@ void coulomb_log_auto() {
           worst < 3e-3, fmt("max |difference| %.1e;", worst) + info);
 }
 
+// C10: coulomb_log_form = multifs against values computed with an independent implementation (Python, Gaussian units) of
+// MULTI-fs's electron-ion logarithm at 0.8 um: n_e [n_c], T_e [eV], Z. All electrons have the same speed, so that
+// T_e = m <u^2 / gamma> / 3 of the cell is exact. Quantum and classical b_min, above and below n_c.
+void coulomb_log_multifs() {
+    const double cs[7][4] = {{104, 40, 3, 1.11371286}, {72, 110, 9, 1.55546848}, {55, 300, 11, 2.81884342}, {10, 500, 11, 4.38842433},
+                             {1, 1000, 11, 6.56834469}, {0.1, 1500, 12, 7.08896049}, {1, 30, 11, 1.54659428}};
+    double worst = 0, ee = 0;
+    std::string info;
+    for (const auto& a : cs) {
+        const double q = 3 * a[1] / 510998.95, u = std::sqrt(0.5 * (q * q + q * std::sqrt(q * q + 4)));   // u^2 / gamma = q
+        double L[2];
+        for (const int sw : {0, 1}) {                 // both orders of the species
+            const std::string text = grid(0, 3, 3, 3, 0.05) +
+                "species e {\n charge = -1\n mass = 1\n mobile = false\n density = " + num(a[0]) + "\n" + ppc(0, 2, 2, 2) + " ux = " + num(u) + "\n}\n"
+                "species i {\n charge = " + num(a[2]) + "\n mass = 49184\n mobile = false\n density = " + num(a[0] / a[2]) + "\n" + ppc(0, 2, 2, 2) + "}\n" +
+                block("ei", sw ? "i" : "e", sw ? "e" : "i", 0, " coulomb_log_form = multifs\n") + "output {\n dir = coll_tmp_out\n}\n";
+            Comm comm;
+            Simulation s(cdeck(text), comm);
+            s.init();
+            step(s);
+            const CollisionTotals T = collisions_totals(s, 0);
+            L[sw] = T.pairs > 0 ? T.lnL / T.pairs : 0;
+        }
+        worst = std::max(worst, std::max(std::fabs(L[0] / a[3] - 1), std::fabs(L[1] / a[3] - 1)));
+        ee = std::max(ee, std::fabs(L[0] - L[1]));
+        info += fmt(" %.4f vs %.4f;", L[0], a[3]);
+    }
+    check("C10 coulomb_log_form = multifs of the particles vs an independent implementation", worst < 1e-4 && ee < 1e-9, fmt("max rel dev %.1e;", worst) + info);
+}
+
+// C11: the automatic log does not depend on the flow of the plasma (decision 160). Al (Z = 11, T_i = 0.1 keV), electrons of 1 keV,
+// n_c: the mean log of the e-i pairs against the average of 1/2 ln(1 + lambda_D^2 / b_min^2) over a Maxwellian (quadrature, SI,
+// lambda_D from the temperatures). The same particles with the flow of an expanding foil (1.6e5 m/s, m_i v^2 / 3 = 27 T_i), or
+// boosted with u = 3 (density times gamma; equal weights there are unequal by v_te / c at rest: 1e-4), must give the same log.
+// A cold beam (u = 100, 0.1 n_c) must not screen this plasma. Few ions per cell: 8 and 2.
+void coulomb_log_flow() {
+    const double Z = 11, mi = 49184.27, Te = 1000 / 510998.95, Ti = 100 / 510998.95;
+    const double e = 1.602176634e-19, eps0 = 8.8541878128e-12, hbar = 1.054571817e-34, me = 9.1093837015e-31, c = 299792458.0;
+    const double omega = 2 * M_PI * c / 0.8e-6, n = eps0 * me * omega * omega / (e * e), kT = 1000 * e;
+    const double ld2 = eps0 / (n * e * e * (1 / kT + Z / (0.1 * kT)));
+    double A = 0, B = 0;
+    for (int k = 0; k < 4000; ++k) {
+        const double x = 6 * (k + 0.5) / 4000, v = x * std::sqrt(kT / me), f = x * x * std::exp(-0.5 * x * x);
+        const double bm = std::max(Z * e * e / (4 * M_PI * eps0 * me * v * v), hbar / (2 * me * v));
+        A += f * std::max(2.0, 0.5 * std::log(1 + ld2 / (bm * bm))); B += f;
+    }
+    const double ref = A / B;
+    auto run = [&](double flow, bool beam, int a, int b, int d) {
+        const double G = std::sqrt(1 + flow * flow);
+        const std::string text = grid(0, 4, 4, 4, 0.05) +
+            "species e {\n charge = -1\n mass = 1\n mobile = false\n density = " + num(G) + "\n" + ppc(0, 8, 4, 4) + "}\n"
+            "species i {\n charge = 11\n mass = 49184.27\n mobile = false\n density = " + num(G / Z) + "\n" + ppc(0, a, b, d) + "}\n" +
+            (beam ? "species b {\n charge = -1\n mass = 1\n mobile = false\n density = 0.1\n" + ppc(0, 2, 2, 2) + " ux = 100\n}\n" : std::string()) +
+            block("ei", "e", "i", 0) + (beam ? block("z", "b", "i", 0) : std::string()) + "output {\n dir = coll_tmp_out\n}\n";
+        Comm comm;
+        Simulation s(cdeck(text), comm);
+        s.init();
+        for (const char* nm : {"e", "i"}) {
+            Species& S = s.species[size_t(idx(s, nm))];
+            std::mt19937_64 rng(nm[0] == 'e' ? 5 : 6);
+            std::normal_distribution<double> g(0, std::sqrt(nm[0] == 'e' ? Te : Ti / mi));
+            std::vector<double> X(S.size()), Y(S.size()), W(S.size());
+            for (size_t p = 0; p < S.size(); ++p) {
+                X[p] = g(rng); Y[p] = g(rng); W[p] = g(rng);
+                X[p] = G * X[p] + flow * std::sqrt(1 + X[p] * X[p] + Y[p] * Y[p] + W[p] * W[p]);
+            }
+            S.set(Species::UX, X); S.set(Species::UY, Y); S.set(Species::UZ, W);
+        }
+        step(s);
+        const CollisionTotals T = collisions_totals(s, 0);
+        return T.pairs > 0 ? T.lnL / T.pairs : 0.0;
+    };
+    const double L0 = run(0, false, 8, 4, 4), Lf = run(1.6e5 / c, false, 8, 4, 4), Lb = run(3, false, 8, 4, 4), Lc = run(0, true, 8, 4, 4);
+    const double L8 = run(1.6e5 / c, false, 2, 2, 2), L2 = run(1.6e5 / c, false, 2, 1, 1);
+    check("C11 automatic Coulomb log of a flowing plasma: at rest vs the quadrature in SI", std::fabs(L0 - ref) < 0.03, fmt("%.4f vs %.4f", L0, ref));
+    check("C11 the same with the flow of an expanding foil and boosted with u = 3", std::fabs(Lf - L0) < 1e-6 && std::fabs(Lb - L0) < 1e-3,
+          fmt("%.4f and %.4f at rest;", Lf, L0) + fmt(" differences %.1e, %.1e", Lf - L0, Lb - L0));
+    check("C11 a cold relativistic beam does not screen the plasma", std::fabs(Lc - L0) < 0.01, fmt("with the beam %.4f, without %.4f", Lc, L0));
+    check("C11 few ions per cell", std::fabs(L8 - ref) < 0.05 && std::fabs(L2 - ref) < 0.3, fmt("8 ions %.4f, 2 ions %.4f", L8, L2) + fmt(" vs %.4f", ref));
+}
+
 void deck_checks() {
     const std::string base = grid(0, 4, 4, 4, 0.1) + "species e {\n charge = -1\n mass = 1\n mobile = false\n density = 1\n}\n"
                              "output {\n dir = coll_tmp_out\n}\n";
@@ -493,6 +574,11 @@ void deck_checks() {
         try { cdeck(base + extra); } catch (const std::exception&) { return true; }
         return false;
     };
+    const std::string ion = "species i {\n charge = 1\n mass = 1836\n density = 1\n}\n", mf = " coulomb_log_form = multifs\n";
+    const bool lf = fails(block("x", "e", "e", 0, mf)) && fails(ion + block("x", "i", "i", 0, mf)) && fails(ion + block("x", "e", "i", 5, mf)) &&
+                    fails(ion + block("x", "e", "i", 0, mf + " quantum_bmin = h\n")) && fails(ion + block("x", "e", "i", 0, " coulomb_log_form = nrl\n")) &&
+                    !fails(ion + block("x", "e", "i", 0, mf)) && !fails(block("x", "e", "e", 0, " coulomb_log_form = perez\n"));
+    check("C8b deck checks of coulomb_log_form (electron-ion blocks only, automatic only)", lf, "");
     const bool ok = fails(block("x", "e", "q", 0)) && fails(block("x", "e", "e", -1)) &&
                     fails(block("x", "e", "e", 0, " every = 0\n")) && fails(block("x", "e", "e", 0, " angle = isotropic\n")) &&
                     fails(block("x", "e", "e", 0, " quantum_bmin = planck\n")) &&
@@ -588,5 +674,7 @@ void test_collisions(Comm&) {
     juttner();
     order_and_totals();
     coulomb_log_auto();
+    coulomb_log_multifs();
+    coulomb_log_flow();
     deck_checks();
 }

@@ -31,6 +31,7 @@ struct PlasmaStateConfig {
     long iteration = -1;               // -1: the only iteration of the file (several: the first, with a note)
     bool round = false;                // charge_states = round (default: mix)
     double min_density = 0;            // n_c: points with n_e = sum Z n_i below are not loaded
+    double hold = 0;                   // code units: the laser wave is set up in the held plasma for this time (held_start.cpp)
     double origin[3] = {0, 0, 0};      // code units, the run's axes: where the file point z = x = y = 0 lies
 };
 
@@ -52,6 +53,14 @@ double plasma_state_load(Simulation& s, size_t index, long gi0, int nx);
 // Collective, after the initial load: the report (loaded and removed particles per species, the removed areal density
 // on the axis) and the block freed.
 void plasma_state_finish(Simulation& s);
+// plasma_state.hold (docs/specs/plasma_state.md "Held start", src/held_start.cpp): for the first `hold` of the run the whole plasma
+// above min_density is a Drude medium at rest (fluid markers at every density, no particles, no marker steps), in which the
+// laser builds up its standing wave; then the plasma of the file is loaded as always, and the electrons get the velocity
+// -J / wp^2 of the medium's current. checks (after the lasers, species and markers are read); the operator (stage Inject).
+constexpr double HOLD_RAMP = 10 * 2 * 3.14159265358979323846;    // rise time of the laser at the start of the hold: 10 periods
+void plasma_state_check_hold(const Config& c);
+class Operator;
+std::unique_ptr<Operator> make_held_start_operator();
 // Hybrid fluid markers from the file (hybrid.plasma_state = <sp>, switch_density; decision 132): the state at the run point
 // p (Cartesian, code units) where n_e = sum_s clamp(Zbar_s) n_s >= hybrid.switch_density; false below or outside the file.
 // The particle loader skips exactly these points (the same n_e at the same point), so markers and particles split the

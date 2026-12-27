@@ -14,6 +14,16 @@ struct CollParams {
     int angle = 0;           // 0: Nanbu's distribution (Perez's fits), 1: the fit of Smilei 5.1
 };
 
+// The electron-ion Coulomb logarithm of the hydro code MULTI-fs (Ramis et al. 2012; coulomb_log_form = multifs, decision 158):
+// ln(1 + max(1, b_max / b_min)), b_max = v_th / max(omega_p, omega0) (screening by the electrons only, v_th = sqrt(T_e / m)),
+// 1 / b_min = 2 min(sqrt(m T_e) / hbar, T_e / (Z e^2)). ne in n_c, te in m_e c^2, kre = k0 r_e, lc = hbar k0 / (m_e c); >= ln 2.
+HD inline double coll_log_multifs(double ne, double te, double z, double kre, double lc) {
+    if (!(te > 0)) return log(2.0);
+    const double kq = sqrt(te) / lc, kc = z > 0 ? te / (z * kre) : kq, k = kq < kc ? kq : kc;
+    const double r = 2 * k * sqrt(te) / (ne > 1 ? sqrt(ne) : 1.0);
+    return log(1 + (r > 1 ? r : 1.0));
+}
+
 // cos(chi) and sin(chi) of the deflection in the centre-of-mass frame for the parameter s, U uniform in (0, 1).
 // angle 0: Nanbu, Phys. Rev. E 55, 4642 (1997), cos chi = ln(e^-A + 2 U sinh A) / A with coth A - 1/A = e^-s, A from the
 // fits of Perez et al. 2012: s < 0.1: cos chi = 1 + s ln U; s < 3: 1/A = polynomial; s < 6: A = 3 e^-s; s >= 6: isotropic.

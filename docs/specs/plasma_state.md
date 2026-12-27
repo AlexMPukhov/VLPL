@@ -76,6 +76,7 @@ plasma_state {
   charge_states = mix           # mix (default) | round
   min_density   = 0.01          # n_c (or cm^-3, m^-3): points with n_e = sum Z n_i below are not loaded; default 0
   z_origin      = 10 um         # RZ: run z of the file's z = 0; Cartesian: x_origin, y_origin, z_origin (run axes)
+  hold          = 180 fs        # optional, 2D with polarization = z: the start with the laser wave in the plasma ("Held start")
 }
 species Al {
   element      = Al             # required; mass from the element unless `mass` is given
@@ -120,6 +121,28 @@ T_e at n_c, the absorbed fraction. In a dense foil the explicit mover heats (ome
 Debye length unresolved): the check runs with `numerics.mover = implicit` (the O6 mover, energy conserving), which now carries
 the per-particle charge states of the plasma-state ions.
 
+## Held start: the laser wave is in the plasma when the particles start (`plasma_state.hold`, decision 159)
+A run from a hydro state starts without light in the plasma. Until the laser has reached n_c the plasma there loses heat to the
+dense target and gets none. With `plasma_state { hold = T }` the run starts with a prelude of the length T:
+
+1. The whole plasma of the file above `min_density` is hybrid markers at rest: a Drude medium with the density and the collision
+   frequency of the file. No particles, no motion, no heating of the plasma.
+2. The laser enters with the intensity of the cut (the first value of the table), switched on over 10 laser periods, and
+   builds up the standing wave of this plasma. The table time starts at t = T.
+3. At t = T the markers are set up again, above `hybrid.switch_density` only, and the particles are loaded from the file. The
+   electrons get the drift of the medium at their place, u_z = -J_z / omega_p^2, and the medium keeps the rest of the current. The
+   heat of the prelude is given to nobody: the plasma starts with the temperatures of the file.
+
+All output times contain T: the time since the hand-over is t - T; `grid.t_end` includes it. Choose T as the way of the light from the left edge to
+n_c and back, plus 10 periods, plus some periods to settle; at the release the code prints how much the heating rate changed over the
+last period and warns above 2 %.
+
+Limits: `cartesian2d` with `polarization = z` (the light then moves electrons only along the ignorable axis, div J = 0, no charge stays
+behind; with p polarization or in RZ the light leaves charge at the critical surface), the implicit mover, the block `hybrid` with
+`plasma_state`, all species from the file, lasers with `envelope = plasma_state`. During the prelude the thin plasma is a
+linear medium too: the warnings of the markers about omega_ce / nu and the drift then concern this plasma and have no
+meaning for the run. Not removed by the held start: the heat flux of the kinetic electrons still has to build up from a Maxwellian.
+
 ## Tests
 - Fast (tests/test_plasma_state.cpp, `make test`): P0 the charge states of mix / round; P1 RZ mix: ion numbers = the
   analytic integral to 1e-12 (exact quadrature), sum Z w to 1e-5 (midpoint error of the z^2 term), mean Z of the
@@ -128,6 +151,9 @@ the per-particle charge states of the plasma-state ions.
   P3 Cart3D mix: electron weights, neutrality; P4 the refused decks. P5 the laser from the cut: a0 from the peak intensity, the waist
   and the focus of the file, the envelope against the analytic Gaussian of the file (3.5e-5), the field against the built-in
   Gaussian laser of the same pulse (3.2e-5 of a0), the refused decks.
+- Held start (P12, 1 and 4 ranks): Al layer rising from 0.02 to 4 n_c over 2 um. With collisions: the time-averaged E_z^2 of the held plasma against
+  the wave equation (RK4) rms 0.9 %, absorbed fraction 0.6862 against 0.6869. Without collisions: over 6 periods after the release the wave is that of
+  a run that stays held, rms 0.7 %; with the quiver velocity of the electrons taken away 31 %. Gauss law 3e-16. The refused decks.
 - End to end (tests/plasma_state.sh, `make plasma_state`; in tests/mpi.sh with NP ranks): a pre-expanded Al foil with a
   partly ionized H contaminant (tests/plasma_state_file.py) in RZ (mix with min_density, round) and 2D; the contract
   checks of `tools/plasma_state_check.py` on the first openPMD output against the file; 1 vs NP ranks: plasma_state.txt

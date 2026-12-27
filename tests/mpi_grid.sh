@@ -88,6 +88,9 @@ grid_case wmedp "Drude medium, window 0.3 c, periodic y z" 1e-12 "diag.txt:3,4,5
 grid_case hcoll "hybrid markers with collisions" 1e-12 "diag.txt:3,4,5:1e-9 hybrid.txt:4,5,6:1e-8" $S $MT $H grid.ny=32 grid.nz=32 \
     grid.nx=64 grid.t_end=30fs output.every=3 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3" "hybrid.T_e=1000 eV" \
     "hybrid.T_i=500 eV" "hybrid.profile=(x > 10 um + 0.5 * y) * (x < 18 um)"
+grid_case hheat "hybrid markers: heat exchange, heat conduction" 1e-12 "diag.txt:3,4,5:1e-9 hybrid.txt:4,5,6:1e-8" $S $MT $H \
+    hybrid.collision_frequency=spitzer grid.ny=32 grid.nz=32 grid.nx=64 grid.t_end=30fs output.every=3 "species electrons.uth_y=0.3" \
+    "species electrons.uth_z=0.3" "hybrid.T_e=1000 eV" "hybrid.T_i=100 eV" "hybrid.profile=(x > 10 um + 0.5 * y) * (x < 18 um)"
 grid_case pmlz "periodic y, pml z" 1e-12 "diag.txt:3,4,5:1e-10" $S grid.ny=32 grid.nz=32 grid.nx=128 grid.t_end=60fs output.every=6 \
     grid.boundary_z=pml pml.cells=6 "species electrons.uth_y=0.3" "species electrons.uth_z=0.3"
 grid_case pmly "pml y, periodic z" 1e-12 "diag.txt:3,4,5:1e-10" $S grid.ny=32 grid.nz=32 grid.nx=128 grid.t_end=60fs output.every=6 \

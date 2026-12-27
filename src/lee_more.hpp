@@ -22,8 +22,23 @@ double lee_more_a_alpha(double t_over_tf);
 double braginskii_alpha0(double z);
 // sigma / (n e^2 tau / m) = A^alpha g_ee
 double lee_more_sigma_factor(double t_over_tf, double z);
+// kappa m / (n T tau) of the electron heat conduction (no current): non-degenerate Braginskii's gamma_0(Z) in the values of Epperlein &
+// Haines (1986), 3.20 at Z = 1 .. 128 / (3 pi) for Z -> infinity (fit 13.58 (Z + 0.2293) / (Z + 4.211), within 2 %)
+double heat_conduction_factor(double z);
+// the same with degeneracy: pi^2 / 3 (Wiedemann-Franz) for T << T_F, interpolated with the weight of A^alpha
+double lee_more_kappa_factor(double t_over_tf, double z);
 // F_1/2(eta) = int_0^inf sqrt(x) / (1 + exp(x - eta)) dx (quadrature; exposed for the tests)
 double fermi_half(double eta);
+// Electron-ion heat exchange with the cap of the binary collisions on every electron: the rate of an electron of speed v is
+// min(C / v^3, v / r_a) (mean free path >= r_a), not the thermal average min(<C / v^3>, v_e / r_a). The heat the electrons give is
+// ~ int min(C, v^4 / r_a) (-df/dv) dv; returned: this over the integral without the cap, for x4 = (v_c / v_t)^4 = C r_a / v_t^4.
+// Maxwellian (closed form): e^(-x^2/2) + (8 - e^(-x^2/2) (x^4 + 4 x^2 + 8)) / x^4
+double ei_cap_factor(double x4);
+// the same for a Fermi distribution of the given T / T_F (quadrature; -> ei_cap_factor for T >> T_F, min(1, v_F^4 / v_c^4) for T << T_F)
+double ei_cap_factor_fermi(double x4, double t_over_tf);
+// nu / omega0 of the electron-ion heat exchange of a marker, d T_i / dt = 2 (m_e / M) Z (T_e - T_i) nu: Braginskii's 1 / tau_e (lee_more: / D)
+// with this cap; n_e, n_i of all kinds, n_k the ions of this kind (as in the binary collisions, r_a and C are those of the species)
+double hybrid_exchange_nu(bool lee_more, double ne, double ni, double nk, double z, double te, double ti, double lambda0, double coulomb_log, double z2n = 0);
 // nu / omega0 of a marker (the medium's sigma = wp^2 / nu): densities n_e, n_i in n_c, T_e, T_i in m_e c^2 (T_i <= 0: no ion
-// screening), lambda0 in m, coulomb_log > 0 fixed, else the Lee-More logarithm
-double hybrid_lee_more_nu(double ne, double ni, double z, double te, double ti, double lambda0, double coulomb_log);
+// screening), lambda0 in m, coulomb_log > 0 fixed, else the Lee-More logarithm; cap = false: without the limit v_e / r_a
+double hybrid_lee_more_nu(double ne, double ni, double z, double te, double ti, double lambda0, double coulomb_log, bool cap = true);

@@ -121,6 +121,7 @@ struct Config {
         return filter_passes > 0 ? filter_passes + (filter_comp ? 1 : 0) + (filter_flat > 1 ? filter_flat - 1 : 0) : 0;
     }   // cells of the stencil
     bool o5 = false;                             // numerics.closure = o5: iRIP's dispersion-corrected closure (decision 72)
+    bool order6 = false;                         // numerics.closure = order6 (o5 is set too): the seven-cell closure (decision 153)
     bool rz_gather_matched = false;              // numerics.rz_gather = matched (decision 80: the gather in the radial map of the deposit; default plain, decision 106)
     bool rz_gather_energy = false;               // numerics.rz_gather = energy (matched; E_r energy-consistent, decision 80)
     bool rz_map_all = false;                     // numerics.rz_axis_map = all (m0, the default: the density-conserving radial map for m = 0 only, decision 106)
@@ -308,6 +309,8 @@ public:
     std::vector<Species> species;
     std::shared_ptr<struct ImplicitMover> mover; // numerics.mover = implicit: its work arrays (implicit_mover.cpp)
     std::unique_ptr<Medium> medium;              // O7: blocks `medium` (medium.hpp); null: none
+    bool held = false;                           // plasma_state.hold: the plasma is still a medium at rest (held_start.cpp)
+    void setup_hybrid();                         // the markers from the deck or the plasma state file (also at the release)
     std::unique_ptr<Hybrid> hybrid;              // block hybrid (hybrid.hpp, decision 132); null: none
     double energy_all = 0;                       // the last total energy of diag.txt with media and markers (rank 0)
     double flux_net = 0, flux_in = 0;            // output.xflux: laser energy in - field and particle energy out, the laser energy in (all ranks) ...
